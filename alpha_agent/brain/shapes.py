@@ -1,0 +1,298 @@
+"""Shape proposals: the one job left to the language model.
+
+Every family found so far came from a *shape*, not a field. Swapping
+``returns`` for ``close/vwap`` for a customer-return sign left the factor
+unchanged at 0.63-0.96 correlation, while changing the skeleton produced two
+independent families. A parameter sweep cannot make that move, so this is where
+the model is asked to contribute.
+
+The model is deliberately not allowed to choose fields. It returns a skeleton
+with a single ``{signal}`` placeholder; the planner picks the field, and the
+skeleton is validated against the operator catalog and the saturated signatures
+before anything is simulated.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from alpha_agent.brain import structure
+from alpha_agent.brain.fields import load_catalog
+from alpha_agent.brain.verifier import verify_expression
+
+PLACEHOLDER = "{signal}"
+
+# The shape the planner already explores exhaustively. A proposal that reduces
+# to this is not new work.
+CANONICAL_SHAPE = "group_neutralize(rank(-ts_rank({signal}, 250)), subindustry)"
+
+SHAPE_SYSTEM_PROMPT = """
+You propose alpha *shape skeletons* for WorldQuant BRAIN, not finished alphas.
+
+A skeleton is a BRAIN Fast Expression template containing exactly one
+`{signal}` placeholder where the data field goes. The field is chosen later by
+a deterministic planner, so never write a field name where `{signal}` belongs.
+Any second field you need must be a fixed, real catalog field, because the
+planner cannot pick a sensible pair.
+
+A shape is the cross-sectional and time-series structure around the signal.
+Two shapes over the same field are different factors; one shape over two
+different fields is usually the same factor. That is why you are asked for
+shapes and not for fields.
+
+Constraints, all enforced by a verifier after you answer:
+- Use only operators the account can call. These are NOT callable and fail
+  immediately: regression_neut, vector_neut, ts_returns, ts_skewness,
+  ts_kurtosis, ts_decay_exp_window, clamp, truncate, keep, tanh, fraction.
+- `hump` takes exactly one positional argument and its threshold must be the
+  `hump=` keyword.
+- At most 3 time-series operators and 2 fields besides `{signal}`.
+- No Python syntax, no assignment, no future data.
+
+What the evidence says, so you do not re-propose dead ends:
+- Fitness is gated by returns, not Sharpe alone. Once turnover is under 0.125,
+  fitness depends only on Sharpe and returns, so slow shapes cap out. Prefer
+  shapes that keep the signal fast enough to earn returns.
+- Neutralisation grouping and lookback window do not decorrelate. Both were
+  swept and stayed above 0.93 against the submitted pool.
+- Adding a fourth leg can raise correlation rather than lower it.
+- `hump` on a ranked signal is inert: every threshold from 0.01 to 0.5 gave
+  identical results.
+
+Return JSON only.
+"""
+
+SHAPE_USER_PROMPT = """
+Propose {n} shape skeletons that are structurally different from each other and
+from everything already in the pool.
+
+The shape already explored exhaustively, do not propose it or a near-clone:
+{canonical}
+
+Saturated structural signatures, avoid these:
+{saturated}
+
+Distilled rules from completed sweeps:
+{rules}
+
+For each skeleton return:
+- skeleton: the template, containing at least one `{{signal}}`
+- mechanism: the economic mechanism the shape isolates, in one sentence
+- why_new: why this shape is not a re-parameterisation of the canonical shape
+- expected_speed: "fast", "medium" or "slow", with the reason
+
+Return:
+{{"shapes": [{{"skeleton": "...", "mechanism": "...", "why_new": "...", "expected_speed": "..."}}]}}
+"""
+
+
+@dataclass
+class ShapeProposal:
+    skeleton: str
+    mechanism: str = ""
+    why_new: str = ""
+    expected_speed: str = ""
+    rejected: str = ""
+    signature: str = ""
+    operators: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skeleton": self.skeleton,
+            "mechanism": self.mechanism,
+            "why_new": self.why_new,
+            "expected_speed": self.expected_speed,
+            "rejected": self.rejected,
+            "signature": self.signature,
+            "operators": self.operators,
+        }
+
+
+def _extract_json(content: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(content)
+    except json.JSONDecodeError:
+        start = content.find("{")
+        end = content.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        payload = json.loads(content[start : end + 1])
+    if not isinstance(payload, dict):
+        raise ValueError("model response must be a JSON object")
+    return payload
+
+
+def _probe_field(catalog: dict[str, Any]) -> str | None:
+    """A high-coverage field used only to check a skeleton is well formed."""
+    best: tuple[float, str] | None = None
+    for entry in catalog.get("fields", []):
+        if not isinstance(entry, dict) or not entry.get("usable_matrix"):
+            continue
+        try:
+            coverage = float(entry.get("coverage") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if coverage < 0.95:
+            continue
+        name = str(entry["id"])
+        if best is None or coverage > best[0]:
+            best = (coverage, name)
+    return best[1] if best else None
+
+
+def shape_signature(analysis: dict[str, Any]) -> str:
+    """Structural signature without the field tags.
+
+    Tags depend on which field fills the placeholder, so a skeleton is compared
+    on the part of the signature that is actually a property of the shape.
+    """
+    groupings = ",".join(analysis.get("known_groupings") or []) or "none"
+    transforms = ",".join(analysis.get("transform_classes") or []) or "none"
+    return (
+        f"group={groupings}"
+        f"|nanfill={int(bool(analysis.get('nan_fill')))}"
+        f"|multi={int(bool(analysis.get('multi_statement')))}"
+        f"|xf={transforms}"
+    )
+
+
+def _submitted_signatures(registry: dict[str, Any], catalog: dict[str, Any]) -> set[str]:
+    signatures: set[str] = set()
+    for alpha in registry.get("alphas", []):
+        if not isinstance(alpha, dict):
+            continue
+        if str(alpha.get("status") or "").upper() != "ACTIVE":
+            continue
+        expression = str(alpha.get("expression") or "")
+        if not expression:
+            continue
+        signatures.add(shape_signature(structure.analyze_structure(expression, catalog)))
+    return signatures
+
+
+def validate_shape(
+    skeleton: str,
+    catalog: dict[str, Any],
+    saturated: set[str],
+    submitted: set[str],
+) -> ShapeProposal:
+    """Check a skeleton before it is allowed to cost a simulation."""
+    proposal = ShapeProposal(skeleton=skeleton)
+    count = skeleton.count(PLACEHOLDER)
+    if count < 1:
+        proposal.rejected = f"contains no {PLACEHOLDER}, so the planner cannot place a field"
+        return proposal
+    # More than one occurrence is fine and common: a conditional shape has to
+    # reference the signal on both sides of the test. Every occurrence is
+    # filled with the same field, so there is no ambiguity.
+    other = re.findall(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}", skeleton)
+    unknown = sorted({name for name in other if name != "signal"})
+    if unknown:
+        proposal.rejected = f"unknown placeholder(s): {', '.join(unknown)}"
+        return proposal
+    if skeleton.strip() == CANONICAL_SHAPE:
+        proposal.rejected = "identical to the canonical shape the planner already sweeps"
+        return proposal
+
+    probe = _probe_field(catalog)
+    if probe is None:
+        proposal.rejected = "no high-coverage field available to validate against"
+        return proposal
+    expression = skeleton.replace(PLACEHOLDER, probe)
+    report = verify_expression(expression)
+    if not report.get("passed"):
+        proposal.rejected = "; ".join(report.get("errors", []))[:240] or "verifier rejected it"
+        return proposal
+
+    analysis = structure.analyze_structure(expression, catalog)
+    proposal.signature = shape_signature(analysis)
+    proposal.operators = sorted(analysis.get("operators") or [])
+    if proposal.signature in saturated:
+        proposal.rejected = f"signature {proposal.signature} is already saturated"
+        return proposal
+    if proposal.signature in submitted:
+        proposal.rejected = f"signature {proposal.signature} is already in the submitted pool"
+        return proposal
+    return proposal
+
+
+def propose_shapes(
+    client: Any,
+    n_shapes: int = 6,
+    saturated_signatures: list[str] | None = None,
+    distilled_rules: list[dict[str, Any]] | None = None,
+    registry: dict[str, Any] | None = None,
+    catalog: dict[str, Any] | None = None,
+) -> tuple[list[ShapeProposal], dict[str, Any]]:
+    """Ask the model for skeletons, then keep only the ones that survive validation."""
+    catalog = catalog or load_catalog()
+    registry = registry or {}
+    saturated = {shape_signature_of(item) for item in (saturated_signatures or [])}
+    submitted = _submitted_signatures(registry, catalog)
+    rules = "\n".join(
+        f"- {rule.get('statement', '').strip()}" for rule in (distilled_rules or [])
+    ) or "- none recorded yet"
+
+    user_prompt = SHAPE_USER_PROMPT.format(
+        n=n_shapes,
+        canonical=CANONICAL_SHAPE,
+        saturated="\n".join(sorted(saturated)) or "- none",
+        rules=rules,
+    )
+    content, usage = client.chat(
+        [
+            {"role": "system", "content": SHAPE_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.8,
+        max_tokens=2400,
+        json_mode=True,
+        thinking=False,
+    )
+    payload = _extract_json(content)
+    raw = payload.get("shapes")
+    if not isinstance(raw, list):
+        raise ValueError("model response must contain a shapes list")
+
+    accepted: list[ShapeProposal] = []
+    rejected: list[ShapeProposal] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        skeleton = str(item.get("skeleton") or "").strip()
+        if not skeleton or skeleton in seen:
+            continue
+        seen.add(skeleton)
+        proposal = validate_shape(skeleton, catalog, saturated, submitted)
+        proposal.mechanism = str(item.get("mechanism") or "").strip()
+        proposal.why_new = str(item.get("why_new") or "").strip()
+        proposal.expected_speed = str(item.get("expected_speed") or "").strip()
+        (rejected if proposal.rejected else accepted).append(proposal)
+
+    summary = {
+        "n_requested": n_shapes,
+        "n_returned": len(raw),
+        "n_accepted": len(accepted),
+        "n_rejected": len(rejected),
+        "usage": usage.__dict__ if hasattr(usage, "__dict__") else str(usage),
+    }
+    return accepted, {"summary": summary, "rejected": [item.to_dict() for item in rejected]}
+
+
+def shape_signature_of(signature: str) -> str:
+    """Strip the field-tag segment from a success-memory signature.
+
+    Success memory records ``group=..|nanfill=..|multi=..|xf=..|tags=..``; the
+    tag segment depends on the field, so it cannot take part in comparing a
+    skeleton whose field is not chosen yet.
+    """
+    parts = [segment for segment in str(signature).split("|") if not segment.startswith("tags=")]
+    return "|".join(parts)
+
+
+def materialize(skeleton: str, signal: str) -> str:
+    return skeleton.replace(PLACEHOLDER, signal)

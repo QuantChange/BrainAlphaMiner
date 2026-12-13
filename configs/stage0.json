@@ -1,0 +1,8 @@
+{
+  "sp500_history_url": "https://raw.githubusercontent.com/fja05680/sp500/master/S%26P%20500%20Historical%20Components%20%26%20Changes%20(Updated).csv",
+  "default_backtest_start": "2002-01-01",
+  "default_backtest_end": "2026-08-18",
+  "default_cost_bps": 10.0,
+  "price_source": "yahoo_chart",
+  "notes": "Stage 0 validates dynamic membership, price coverage, and a static equal-weight baseline before LLM integration."
+}

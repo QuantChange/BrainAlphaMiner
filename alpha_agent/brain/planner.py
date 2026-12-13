@@ -1,0 +1,715 @@
+"""Decides what to do next, without a human in the loop.
+
+The planner is the part of the loop that used to be judgement: which field to
+probe, which near-miss is worth another simulation, and which family is dead.
+It answers those from the catalog, the registry, the feasibility arithmetic and
+the family ledger, so the same inputs always produce the same plan and the plan
+can be reviewed before anything is simulated.
+
+What it deliberately does not do is invent a new expression skeleton. That is
+the one move a parameter sweep cannot make, and it stays with the language
+model.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field, replace
+from statistics import median
+from typing import Any
+
+from alpha_agent.brain import correlate, feasibility, structure
+from alpha_agent.brain.correlate import MUTUAL_CORRELATION_LIMIT, SELF_CORRELATION_LIMIT
+from alpha_agent.brain.family_ledger import KILLED, PROMOTED, FamilyLedger
+from alpha_agent.brain.repair import Candidate, measurement_fix, probe, repair_plan
+
+PROBE = "probe"
+REPAIR = "repair"
+KILL = "kill"
+PROMOTE = "promote"
+MEASURE = "measure"
+
+# A category that already shipped an alpha is a prior against, not a ban: a new
+# field or a new shape can still be independent of what is in the pool.
+OCCUPIED_CATEGORY_PENALTY = 0.4
+
+
+@dataclass
+class Action:
+    kind: str
+    field_id: str
+    reason: str
+    candidate: Candidate | None = None
+    lever: str = ""
+    alpha_id: str = ""
+    priority: float = 0.0
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "field_id": self.field_id,
+            "reason": self.reason,
+            "expression": self.candidate.expression if self.candidate else "",
+            "label": self.candidate.label() if self.candidate else "",
+            # The decay has to travel with the action. Without it the job writer
+            # falls back to the default and silently runs every repair at decay 8,
+            # which throws away the decay lever entirely.
+            "decay": self.candidate.decay if self.candidate else None,
+            "lever": self.lever,
+            "alpha_id": self.alpha_id,
+            "priority": round(self.priority, 4),
+            "evidence": self.evidence,
+        }
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def signal_fields(expression: str, catalog: dict[str, Any]) -> list[str]:
+    """Catalog fields an expression reads as signal, excluding grouping arguments.
+
+    ``subindustry`` is a catalog field, so without this exclusion every
+    grouped expression looks multi-field and gets skipped by the repair scan.
+    """
+    known = {
+        str(entry.get("id"))
+        for entry in catalog.get("fields", [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
+    analysis = structure.analyze_structure(expression, catalog)
+    groupings = {str(name) for name in analysis.get("groupings", [])}
+    return [
+        name
+        for name in analysis.get("fields", [])
+        if name in known and name not in groupings
+    ]
+
+
+# A field whose description names a fast quantity — a return, a percent change,
+# an intraday or per-minute price move — has carried roughly twice the median
+# Sharpe of one described as a score, rank, count or estimate. That matches the
+# mechanism: once turnover falls under the platform floor, fitness depends only
+# on Sharpe and returns, so slow fields cap out.
+FAST_DESCRIPTION = re.compile(r"return|percent change|pct|intraday|minute|price", re.IGNORECASE)
+MIN_SAMPLES_PER_GROUP = 5
+SPEED_BOOST_BOUNDS = (1.0, 3.0)
+
+
+def is_fast_field(entry: dict[str, Any]) -> bool:
+    return bool(FAST_DESCRIPTION.search(str(entry.get("description") or "")))
+
+
+def learn_speed_boost(
+    registry: dict[str, Any],
+    catalog: dict[str, Any],
+) -> tuple[float, dict[str, Any]]:
+    """Derive the fast-field boost from what has already been simulated.
+
+    The boost is recomputed from the registry rather than fixed, so the prior
+    sharpens as more fields are measured instead of freezing at whatever the
+    first sample happened to show. It falls back to no boost when either group
+    is too small to mean anything.
+    """
+    by_id = {
+        str(entry.get("id")): entry
+        for entry in catalog.get("fields", [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
+    best: dict[str, float] = {}
+    for alpha in registry.get("alphas", []):
+        if not isinstance(alpha, dict):
+            continue
+        expression = str(alpha.get("expression") or "")
+        if not expression:
+            continue
+        fields = signal_fields(expression, catalog)
+        if len(fields) != 1:
+            continue
+        sharpe = _as_float((alpha.get("metrics") or {}).get("sharpe"))
+        if sharpe is None:
+            continue
+        best[fields[0]] = max(best.get(fields[0], 0.0), abs(sharpe))
+
+    fast = [value for field_id, value in best.items() if is_fast_field(by_id.get(field_id, {}))]
+    slow = [value for field_id, value in best.items() if field_id not in {
+        key for key in best if is_fast_field(by_id.get(key, {}))
+    }]
+    detail = {"n_fast": len(fast), "n_slow": len(slow), "boost": 1.0}
+    if len(fast) < MIN_SAMPLES_PER_GROUP or len(slow) < MIN_SAMPLES_PER_GROUP:
+        return 1.0, detail
+    ratio = median(fast) / median(slow) if median(slow) > 0 else 1.0
+    boost = min(max(ratio, SPEED_BOOST_BOUNDS[0]), SPEED_BOOST_BOUNDS[1])
+    detail["boost"] = round(boost, 3)
+    detail["median_fast"] = round(median(fast), 3)
+    detail["median_slow"] = round(median(slow), 3)
+    return boost, detail
+
+
+def field_score(entry: dict[str, Any], speed_boost: float = 1.0) -> float:
+    """Rank an untested field by how likely it is to carry a usable signal.
+
+    Coverage decides whether the field is populated at all; platform usage is a
+    weak proxy for how much signal the field is believed to carry. Multiplying
+    keeps a widely used but half-empty field from outranking a complete one.
+    The speed prior then favours fields that measure something fast, because
+    those are the ones that can clear the fitness gate.
+    """
+    coverage = _as_float(entry.get("coverage")) or 0.0
+    users = _as_float(entry.get("user_count")) or 0.0
+    if coverage <= 0:
+        return 0.0
+    base = coverage * (1.0 + (users ** 0.5) / 100.0)
+    return base * (speed_boost if is_fast_field(entry) else 1.0)
+
+
+def candidate_fields(
+    catalog: dict[str, Any],
+    ledger: FamilyLedger,
+    min_coverage: float = 0.6,
+    exclude_categories: set[str] | None = None,
+    occupied: set[str] | None = None,
+    speed_boost: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Usable, well-covered fields the ledger has not already ruled out.
+
+    The occupied-category penalty has to apply here and not only to the emitted
+    priority, because this is where the probe budget is spent.
+    """
+    exclude = exclude_categories or set()
+    occupied = occupied or set()
+    result: list[dict[str, Any]] = []
+    for entry in catalog.get("fields", []):
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        if not entry.get("usable_matrix"):
+            continue
+        coverage = _as_float(entry.get("coverage")) or 0.0
+        if coverage < min_coverage:
+            continue
+        field_id = str(entry["id"])
+        if str(entry.get("category") or "") in exclude:
+            continue
+        state = ledger.get(field_id)
+        if state is not None and state.status in {KILLED, PROMOTED}:
+            continue
+        result.append(entry)
+
+    def rank(entry: dict[str, Any]) -> float:
+        score = field_score(entry, speed_boost)
+        if str(entry.get("category") or "") in occupied:
+            return score * OCCUPIED_CATEGORY_PENALTY
+        return score
+
+    result.sort(key=rank, reverse=True)
+    return result
+
+
+def occupied_categories(registry: dict[str, Any], catalog: dict[str, Any]) -> set[str]:
+    """Categories that already have a submitted alpha reading them.
+
+    An occupied category is not closed: a new field or a new shape can still be
+    independent of what shipped. It is a prior against, not a ban, so probes
+    from these categories are ranked below untouched ones instead of dropped.
+    """
+    by_id = {
+        str(entry.get("id")): str(entry.get("category") or "")
+        for entry in catalog.get("fields", [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
+    occupied: set[str] = set()
+    for alpha in registry.get("alphas", []):
+        if not isinstance(alpha, dict):
+            continue
+        if str(alpha.get("status") or "").upper() != "ACTIVE":
+            continue
+        for field_id in signal_fields(str(alpha.get("expression") or ""), catalog):
+            category = by_id.get(field_id)
+            if category:
+                occupied.add(category)
+    return occupied
+
+
+def plan_probes(
+    catalog: dict[str, Any],
+    ledger: FamilyLedger,
+    limit: int = 10,
+    min_coverage: float = 0.6,
+    exclude_categories: set[str] | None = None,
+    occupied: set[str] | None = None,
+    speed_boost: float = 1.0,
+) -> list[Action]:
+    """Opening probes for fields nothing has touched yet.
+
+    The budget is spread across categories rather than spent on the global
+    top-N, because a single score formula lets one category monopolise every
+    probe and the field that worked can sit just below the cut inside a
+    category nobody else is exploring.
+    """
+    occupied = occupied or set()
+    tried_ids = {state.field_id for state in ledger.fields.values()}
+    by_category: dict[str, list[dict[str, Any]]] = {}
+    for entry in candidate_fields(catalog, ledger, min_coverage, exclude_categories, occupied, speed_boost):
+        field_id = str(entry["id"])
+        if field_id in tried_ids:
+            continue
+        category = str(entry.get("category") or "")
+        by_category.setdefault(category, []).append(entry)
+
+    actions: list[Action] = []
+    chosen: set[str] = set()
+    round_index = 0
+    categories = sorted(by_category)
+    while len(chosen) < limit and categories:
+        progressed = False
+        for category in list(categories):
+            entries = by_category[category]
+            if round_index >= len(entries):
+                categories.remove(category)
+                continue
+            entry = entries[round_index]
+            field_id = str(entry["id"])
+            if field_id in chosen:
+                continue
+            chosen.add(field_id)
+            progressed = True
+            score = field_score(entry, speed_boost)
+            is_occupied = category in occupied
+            if is_occupied:
+                score *= OCCUPIED_CATEGORY_PENALTY
+            for candidate in probe(field_id):
+                actions.append(
+                    Action(
+                        kind=PROBE,
+                        field_id=field_id,
+                        reason=(
+                            f"untested, coverage {_as_float(entry.get('coverage')):.2f}, "
+                            f"category {category}"
+                            + (" (already occupied by the pool, ranked lower)" if is_occupied else "")
+                        ),
+                        candidate=candidate,
+                        priority=score,
+                        evidence={
+                            "coverage": entry.get("coverage"),
+                            "user_count": entry.get("user_count"),
+                            "category": category,
+                            "description": entry.get("description"),
+                            "occupied_category": is_occupied,
+                        },
+                    )
+                )
+            if len(chosen) >= limit:
+                break
+        if not progressed:
+            break
+        round_index += 1
+    return actions
+
+
+def plan_from_observation(
+    field_id: str,
+    alpha_id: str,
+    candidate: Candidate,
+    observation: feasibility.Observation,
+    ledger: FamilyLedger,
+) -> list[Action]:
+    """Turn one simulated result into the next actions.
+
+    Measurement comes before judgement: a probe whose null handling distorts
+    turnover cannot be judged at all, so it is re-measured first. Only then does
+    the feasibility gate decide between repairing and abandoning.
+    """
+    fix = measurement_fix(candidate, observation.failing)
+    if fix is not None:
+        return [
+            Action(
+                kind=MEASURE,
+                field_id=field_id,
+                reason=(
+                    "null handling is distorting turnover, so this probe cannot be judged "
+                    "until it is re-measured with the fill"
+                ),
+                candidate=fix,
+                alpha_id=alpha_id,
+                priority=1.0,
+                evidence={"failing": list(observation.failing)},
+            )
+        ]
+
+    verdict = feasibility.judge(observation)
+    if verdict.status == feasibility.KILL:
+        return [
+            Action(
+                kind=KILL,
+                field_id=field_id,
+                reason=verdict.reason,
+                alpha_id=alpha_id,
+                priority=0.0,
+                evidence={
+                    "sharpe": observation.sharpe,
+                    "returns": observation.returns,
+                    "turnover": observation.turnover,
+                    "required_sharpe": verdict.required_sharpe,
+                    "blocking": list(verdict.blocking),
+                },
+            )
+        ]
+
+    if verdict.status == feasibility.PASS:
+        return [
+            Action(
+                kind=PROMOTE,
+                field_id=field_id,
+                reason=verdict.reason,
+                candidate=candidate,
+                alpha_id=alpha_id,
+                priority=2.0,
+                evidence={
+                    "sharpe": observation.sharpe,
+                    "returns": observation.returns,
+                    "turnover": observation.turnover,
+                },
+            )
+        ]
+
+    actions: list[Action] = []
+    for lever, next_candidate in repair_plan(candidate, verdict.blocking, ledger.tried(field_id)):
+        actions.append(
+            Action(
+                kind=REPAIR,
+                field_id=field_id,
+                reason=f"{verdict.reason}; {lever.rationale}",
+                candidate=next_candidate,
+                lever=lever.name,
+                alpha_id=alpha_id,
+                priority=1.0,
+                evidence={
+                    "required_sharpe": verdict.required_sharpe,
+                    "observed_sharpe": verdict.observed_sharpe,
+                    "max_turnover": verdict.max_turnover,
+                    "blocking": list(verdict.blocking),
+                },
+            )
+        )
+    if not actions:
+        actions.append(
+            Action(
+                kind=KILL,
+                field_id=field_id,
+                reason="every applicable lever has already been simulated",
+                alpha_id=alpha_id,
+                evidence={"blocking": list(verdict.blocking)},
+            )
+        )
+    return actions
+
+
+def plan_closures(
+    registry: dict[str, Any],
+    catalog: dict[str, Any],
+    ledger: FamilyLedger,
+    series: dict[str, dict[str, float]],
+    active: list[str],
+    limit: float = SELF_CORRELATION_LIMIT,
+) -> list[Action]:
+    """Kill fields whose best attempt is already occupied by the submitted pool.
+
+    A field can pass every platform check and still be worthless because a
+    submitted alpha already expresses it. The platform's own self-correlation
+    check only runs at submission time, so this is the gate that stops the
+    system spending simulations on a family it has already shipped.
+    """
+    by_id = {
+        str(alpha.get("id")): alpha
+        for alpha in registry.get("alphas", [])
+        if isinstance(alpha, dict) and alpha.get("id")
+    }
+    shipped = set(active)
+    actions: list[Action] = []
+    for field_id, state in ledger.fields.items():
+        if state.status == KILLED:
+            continue
+        best_id = ""
+        best_sharpe = -1.0
+        for alpha_id in state.alpha_ids:
+            alpha = by_id.get(alpha_id)
+            if not alpha:
+                continue
+            sharpe = _as_float((alpha.get("metrics") or {}).get("sharpe"))
+            if sharpe is None or sharpe <= best_sharpe:
+                continue
+            best_sharpe = sharpe
+            best_id = alpha_id
+        if not best_id:
+            continue
+        if best_id in shipped:
+            actions.append(
+                Action(
+                    kind=KILL,
+                    field_id=field_id,
+                    reason=f"its best attempt {best_id} is already submitted, so the field is occupied",
+                    alpha_id=best_id,
+                    evidence={"best_alpha": best_id, "best_sharpe": best_sharpe},
+                )
+            )
+            continue
+        verdict = correlate.gate(best_id, series, active, limit)
+        if verdict.get("result") != "FAIL":
+            continue
+        actions.append(
+            Action(
+                kind=KILL,
+                field_id=field_id,
+                reason=f"best attempt {best_id} is already in the pool: {verdict['reason']}",
+                alpha_id=best_id,
+                priority=0.0,
+                evidence={
+                    "best_alpha": best_id,
+                    "best_sharpe": best_sharpe,
+                    "correlation": verdict.get("max"),
+                    "against": verdict.get("against"),
+                },
+            )
+        )
+    return actions
+
+
+def plan(
+    registry: dict[str, Any],
+    catalog: dict[str, Any],
+    ledger: FamilyLedger,
+    series: dict[str, dict[str, float]] | None = None,
+    active: list[str] | None = None,
+    max_probes: int = 10,
+    min_coverage: float = 0.6,
+    exclude_categories: set[str] | None = None,
+    speed_boost: float = 1.0,
+) -> dict[str, Any]:
+    """The full next-step plan: closures, promotions, repairs, then fresh probes.
+
+    Closures run first and are applied to a working copy of the ledger, so a
+    field the pool already covers is never also proposed for repair or probe.
+    Repairs rank above probes because a field already measured is cheaper to
+    finish than a new field is to open.
+    """
+    working = FamilyLedger({key: value for key, value in ledger.fields.items()})
+    actions: list[Action] = []
+
+    if series and active:
+        for action in plan_closures(registry, catalog, working, series, active):
+            working.kill(action.field_id, action.reason)
+            actions.append(action)
+
+    seen_alphas: set[str] = set()
+    promotions: dict[str, list[Action]] = {}
+    failing: list[tuple[str, str, str, feasibility.Observation, dict[str, Any]]] = []
+    for alpha in registry.get("alphas", []):
+        if not isinstance(alpha, dict):
+            continue
+        alpha_id = str(alpha.get("id") or "")
+        expression = str(alpha.get("expression") or "")
+        if not alpha_id or not expression or alpha_id in seen_alphas:
+            continue
+        if str(alpha.get("status") or "").upper() == "ACTIVE":
+            continue
+        fields = signal_fields(expression, catalog)
+        if len(fields) != 1:
+            continue
+        field_id = fields[0]
+        state = working.get(field_id)
+        if state is not None and state.status == KILLED:
+            continue
+        observation = feasibility.Observation.from_alpha(alpha)
+        seen_alphas.add(alpha_id)
+
+        if not observation.failing:
+            promotion = _promotion(field_id, alpha_id, expression, observation, series, active)
+            if promotion.kind == PROMOTE:
+                promotions.setdefault(field_id, []).append(promotion)
+            else:
+                actions.append(promotion)
+            continue
+        failing.append((field_id, alpha_id, expression, observation, alpha))
+
+    # Siblings of one field are the same factor at 0.96-0.99 correlation, so
+    # only the strongest is worth surfacing. The rest are recorded as evidence
+    # rather than as separate submission candidates.
+    for field_id, candidates in promotions.items():
+        best = max(candidates, key=lambda action: action.evidence.get("sharpe") or 0.0)
+        best.evidence["siblings"] = [
+            {"alpha_id": action.alpha_id, "sharpe": action.evidence.get("sharpe")}
+            for action in candidates
+            if action.alpha_id != best.alpha_id
+        ]
+        working.promote(field_id, best.alpha_id, best.reason)
+        actions.append(best)
+
+    # Promoting marks the field as holding a candidate, not as finished: the
+    # candidate is only spent once it is submitted, which the closure pass above
+    # detects on the next cycle.
+
+    # Repairs run after promotions so a field that already produced a submittable
+    # alpha is not also queued for more simulations on its near-misses.
+    for field_id, alpha_id, expression, observation, alpha in failing:
+        state = working.get(field_id)
+        if state is not None and state.status in {KILLED, PROMOTED}:
+            # A promoted field already holds a submittable candidate, and its
+            # variants correlate at 0.96-0.99, so more repairs on it cannot
+            # yield a second independent alpha.
+            continue
+        settings = alpha.get("settings") or {}
+        decay = int(_as_float(settings.get("decay")) or 8)
+        candidate = Candidate.parse(expression, decay=decay)
+        if candidate is None:
+            continue
+        actions.extend(plan_from_observation(field_id, alpha_id, candidate, observation, working))
+
+    actions.extend(
+        plan_probes(
+            catalog,
+            working,
+            max_probes,
+            min_coverage,
+            exclude_categories,
+            occupied_categories(registry, catalog),
+            speed_boost,
+        )
+    )
+
+    order = {PROMOTE: 0, REPAIR: 1, MEASURE: 2, PROBE: 3, KILL: 4}
+    actions.sort(key=lambda action: (order.get(action.kind, 9), -action.priority))
+
+    unique: list[Action] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for action in actions:
+        key = (action.kind, action.field_id, action.candidate.label() if action.candidate else "")
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique.append(action)
+
+    return {
+        "speed_boost": round(speed_boost, 3),
+        "n_actions": len(unique),
+        "by_kind": {
+            kind: sum(1 for action in unique if action.kind == kind)
+            for kind in (PROMOTE, REPAIR, MEASURE, PROBE, KILL)
+        },
+        "actions": [action.to_dict() for action in unique],
+        "limits": {
+            "self_correlation": SELF_CORRELATION_LIMIT,
+            "mutual_correlation": MUTUAL_CORRELATION_LIMIT,
+        },
+    }
+
+
+def _promotion(
+    field_id: str,
+    alpha_id: str,
+    expression: str,
+    observation: feasibility.Observation,
+    series: dict[str, dict[str, float]] | None,
+    active: list[str] | None,
+) -> Action:
+    """A clean alpha is only worth surfacing if it is also independent."""
+    candidate = Candidate.parse(expression)
+    evidence: dict[str, Any] = {
+        "sharpe": observation.sharpe,
+        "returns": observation.returns,
+        "turnover": observation.turnover,
+    }
+    if series and active:
+        verdict = correlate.gate(alpha_id, series, active)
+        evidence["pool_gate"] = verdict
+        if verdict.get("result") == "FAIL":
+            return Action(
+                kind=KILL,
+                field_id=field_id,
+                reason=f"passes every check but is already in the pool: {verdict['reason']}",
+                alpha_id=alpha_id,
+                candidate=candidate,
+                evidence=evidence,
+            )
+    return Action(
+        kind=PROMOTE,
+        field_id=field_id,
+        reason="clears every platform check and is independent of the submitted pool",
+        candidate=candidate,
+        alpha_id=alpha_id,
+        priority=2.0,
+        evidence=evidence,
+    )
+
+
+def actions_to_jobs(
+    plan_result: dict[str, Any],
+    registry: dict[str, Any],
+    limit: int = 24,
+) -> dict[str, Any]:
+    """Turn a plan into a job file the browser session can simulate.
+
+    The controller stops short of calling the platform itself: submissions go
+    through the logged-in browser session, so the plan is emitted as data and
+    the loop resumes when the results are imported.
+    """
+    from alpha_agent.brain.repair import default_settings
+    from alpha_agent.brain.verifier import verify_expression
+
+    buckets: dict[str, list[dict[str, Any]]] = {PROBE: [], MEASURE: [], REPAIR: []}
+    for action in plan_result.get("actions", []):
+        kind = action.get("kind")
+        if kind in buckets:
+            buckets[kind].append(action)
+
+    jobs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def emit(kind: str, action: dict[str, Any]) -> None:
+        expression = action.get("expression") or ""
+        if not expression or expression in seen:
+            return
+        seen.add(expression)
+        candidate = Candidate.parse(expression)
+        if candidate is None:
+            return
+        decay = action.get("decay")
+        if decay is not None:
+            candidate = replace(candidate, decay=int(decay))
+        settings = candidate.settings(default_settings())
+        report = verify_expression(expression, settings)
+        if not report.get("passed"):
+            return
+        jobs.append(
+            {
+                "job_id": f"{kind}__{action.get('field_id')}__{candidate.label()}",
+                "kind": kind,
+                "expression": expression,
+                "settings": settings,
+                "changes": {},
+                "verification": report,
+                "family": str(action.get("field_id") or ""),
+                "scan": {
+                    "variant": "autonomy",
+                    "action": kind,
+                    "lever": action.get("lever") or "",
+                    "from_alpha": action.get("alpha_id") or "",
+                    "reason": action.get("reason") or "",
+                },
+            }
+        )
+
+    # Round-robin across kinds. Taking the plan in priority order let the
+    # measurement queue consume the whole budget, so fresh probes never ran and
+    # a shape experiment had no field baseline to compare against.
+    order = [REPAIR, PROBE, MEASURE]
+    index = 0
+    while len(jobs) < limit and any(buckets[kind][index:] for kind in order):
+        for kind in order:
+            if index < len(buckets[kind]) and len(jobs) < limit:
+                emit(kind, buckets[kind][index])
+        index += 1
+    return {"jobs": jobs}

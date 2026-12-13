@@ -1,0 +1,14 @@
+# 统一行尾，避免 Windows / Linux 之间的差异污染 diff
+* text=auto eol=lf
+
+*.py   text diff=python
+*.md   text
+*.json text
+*.yml  text
+*.txt  text
+
+# 二进制不做行尾转换
+*.pdf  binary
+*.png  binary
+*.jpg  binary
+*.parquet binary
