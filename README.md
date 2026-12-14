@@ -1,12 +1,12 @@
-# alpha-agent — Agent 驱动的因子挖掘自动化系统
+# BrainAlphaMiner — Agent 驱动的因子挖掘自动化系统
 
-一套面向 **WorldQuant BRAIN** 平台的单因子自动化挖掘系统，外加一条历史遗留的本地 S&P 500 多因子研究管线。
+一套面向 **WorldQuant BRAIN** 平台的单因子自动化挖掘系统。
 
 系统的核心目标不是"让大模型随便生成因子公式"，而是把因子挖掘变成一个**可审计、可复现、能从失败中自我迭代**的工程闭环：
 
 - 每一次试验都有**哈希**、有**谱系**、有**账本**记录 —— 三个月后你还能回答"这个因子当初为什么被生成、为什么被否决"；
 - 每一个失败都被归类成**失败码**并映射到**修复动作** —— 失败不会白费，会变成下一轮的输入；
-- 每一个候选都要同时通过 **BRAIN 平台检查 + 文献证据 + 稳健性 + 因子池边际贡献** 四道闸门才会被标记为"有效"。
+- 每一个候选都要通过 **BRAIN 平台检查 + 稳健性 + 因子池边际贡献** 才能进入"有效"名单；**文献证据评分是可选的独立命令，不在主流程里**（见 [10.13](#1013-literaturepy--文献评审学术--公开研报)）。
 
 > **免责声明**：本项目仅用于量化研究方法论与工程实践的交流，不构成任何投资建议。使用 WorldQuant BRAIN 平台须遵守其用户协议；本仓库不包含任何平台凭据、账号信息或抓取到的平台数据。
 
@@ -38,7 +38,7 @@
   - [2.4 工程与计算机概念](#24-工程与计算机概念)
   - [2.5 本系统自己造的概念](#25-本系统自己造的概念)
 - [3. 一个因子的完整生命周期（真实案例）](#3-一个因子的完整生命周期真实案例)
-- [4. 系统定位与两条管线](#4-系统定位与两条管线)
+- [4. 系统定位](#4-系统定位)
 - [5. 整体架构](#5-整体架构)
 - [6. 目录结构](#6-目录结构)
 - [7. 环境准备](#7-环境准备)
@@ -49,12 +49,11 @@
 - [11. CLI 命令全表](#11-cli-命令全表)
 - [12. 浏览器会话半自动操作](#12-浏览器会话半自动操作)
 - [13. 筛选闸门总表](#13-筛选闸门总表)
-- [14. Legacy 本地 S&P 500 管线](#14-legacy-本地-sp-500-管线)
-- [15. 测试](#15-测试)
-- [16. 参考文献](#16-参考文献)
-- [17. 开源前清理清单](#17-开源前清理清单)
-- [18. 已知局限](#18-已知局限)
-- [19. 许可证](#19-许可证)
+- [14. 测试](#14-测试)
+- [15. 参考文献](#15-参考文献)
+- [16. 开源前清理清单](#16-开源前清理清单)
+- [17. 已知局限](#17-已知局限)
+- [18. 许可证](#18-许可证)
 - [附：一次完整循环的命令序列](#附一次完整循环的命令序列)
 
 ---
@@ -134,14 +133,14 @@
 #### 单因子（single factor）vs 多因子（multi-factor）
 
 - **是什么**：单因子只看一个信号；多因子把多个信号加权合成一个。
-- **在系统里**：BRAIN 主线**只做单因子**。多因子与因子择时属于 Legacy 管线，已停止主推。
+- **在系统里**：本系统**只做单因子** —— 多因子合成不在范围内，BRAIN 的提交检查也是按单因子设计的。
 - **为什么需要**：先保证单个信号本身有效且不重复，再谈组合。组合优化是另一个问题（权重怎么给、风险怎么配），会掩盖单因子的质量问题。
-- **例子**：本系统挖出的 `akR5pNY9` 是单因子；Legacy 里的 `multifactor.py` 用 ICIR 加权把多个因子合成一个组合。
+- **例子**：`j2oZXdrO`、`d5YxWKmY` 都是单因子。每个因子独立提交、独立过检查、独立进因子池。
 
 #### 回测（backtest）
 
 - **是什么**：用历史数据模拟"如果当初按这个信号交易，收益会是多少"。
-- **在系统里**：BRAIN 主线的回测**完全由 BRAIN 平台执行**，本系统只提交表达式、读取结果。Legacy 管线才有本地回测。
+- **在系统里**：回测**完全由 BRAIN 平台执行**，本系统只提交表达式、读取结果，不自己算。
 - **为什么需要**：把回测外包给平台，避免本系统自己实现一套和平台口径不同的回测（那会导致两边数字对不上）。
 - **例子**：本系统提交 `2 * rank(...) + rank(...)` 到 BRAIN，BRAIN 返回 Sharpe 1.43、换手 10.38% 等指标。
 
@@ -150,9 +149,9 @@
 - **是什么**：
   - **多空**：买入信号排名靠前的股票，同时**卖空**排名靠后的股票。收益来自"多头涨得比空头多"，和市场整体涨跌关系不大。
   - **纯多头**：只买排名靠前的股票，不做空。收益里混入了市场本身的涨跌。
-- **在系统里**：**BRAIN 是多空 alpha 权重组合**（权重正负都有，按信号强度分配）。Legacy 本地回测是纯多头等权 top-K。
+- **在系统里**：**BRAIN 是多空 alpha 权重组合**（权重正负都有，按信号强度分配），不是纯多头等权。
 - **为什么需要**：**这两条曲线的口径完全不同，不能直接比较。** 这是本项目把主线从本地迁到 BRAIN 的核心原因之一。
-- **例子**：BRAIN 曲线 = `1 + 累计PnL / 账面规模`，反映多空组合的累计盈亏；Legacy 曲线 = 纯多头组合的净值（NAV）。
+- **例子**：看板曲线 = `1 + 累计PnL / 账面规模`，反映多空组合的累计盈亏。
 
 #### NAV / 净值
 
@@ -213,7 +212,7 @@
 - **全称**：basis points
 - **中文**：基点
 - **是什么**：万分之一。10 bps = 0.10%。
-- **在系统里**：压力测试用 5 / 10 / 20 bps 三档交易成本；Legacy 回测默认 10 bps。
+- **在系统里**：压力测试用 5 / 10 / 20 bps 三档交易成本。
 - **为什么需要**：交易成本通常用基点报价。
 - **例子**：换手 10.38%，成本 10 bps → 每日成本 = 0.1038 × 0.0010 = 0.01038%，年化约 2.6%。
 
@@ -225,29 +224,6 @@
 - **在系统里**：BRAIN 返回三段指标 —— `is`（全区间）、`train`（训练期）、`test`（测试期，BRAIN 默认 `testPeriod = P1Y` 即最后 1 年）。系统的稳健性作业会额外跑一个独立的 OOS 设置。
 - **为什么需要**：IS 表现好是"你在这段数据上找到了规律"；OOS 表现好才是"这个规律可能真的存在"。
 - **例子**：`akR5pNY9` IS Sharpe 1.43，但 OOS Sharpe 只有 0.52 —— 明显衰减。系统会打上 `OOS_DECAY` 失败码。
-
-#### IC（信息系数）
-
-- **全称**：Information Coefficient
-- **中文**：信息系数
-- **是什么**：因子值与**未来收益**之间的相关系数。IC = 0.03 已经算不错，0.05 以上很强。
-- **在系统里**：**只出现在 Legacy 管线**。BRAIN 主线不用 IC，用 Sharpe/Fitness。
-- **为什么需要**：IC 是学术界和本地回测的标准指标。
-- **例子**：Legacy 的 `factor_metrics` 输出 ic、icir、rank_ic、rank_icir。
-
-#### RankIC
-
-- **是什么**：用**秩相关**（Spearman）代替皮尔逊相关算的 IC。
-- **为什么需要**：因子值往往有极端值（outlier），皮尔逊相关会被少数极端点主导；秩相关更稳健。
-- **在系统里**：Legacy 的接受门槛要求 IC 和 RankIC 都为正。
-
-#### ICIR
-
-- **全称**：Information Coefficient Information Ratio
-- **中文**：信息系数的信息比
-- **是什么**：`IC 均值 / IC 标准差`，衡量 IC 的稳定性。
-- **在系统里**：Legacy 的多因子组合用它做**风险预算** —— ICIR 高的因子分到更多权重。
-- **为什么需要**：IC 均值高但波动大，等于信号不稳定，不该给大权重。
 
 #### 因子池（factor pool）
 
@@ -355,31 +331,31 @@
 #### 存活偏差（survivorship bias）
 
 - **是什么**：只用**今天还活着**的股票做回测，忽略了中途退市 / 被收购的公司，会系统性高估收益。
-- **在系统里**：BRAIN 的股票池（TOP3000 等）是 **point-in-time** 的，天然没有这个问题。Legacy 管线也专门用了历史成分股快照。
+- **在系统里**：BRAIN 的股票池（TOP3000 等）是 **point-in-time** 的，天然没有这个问题。
 - **为什么需要**：这是回测最经典的陷阱之一。
 
 #### 前视偏差（look-ahead bias）
 
 - **是什么**：在回测的某一天，使用了**那天还不存在**的信息（比如用 12 月 31 日才公布的财报去预测 1 月的收益）。
-- **在系统里**：校验器会拒绝负的时间位移（`ts_delay(x, -5)` 之类），因为那等于偷看未来。Legacy 的 SEC 基本面用 `filed → available_at` 做严格的时点过滤。
+- **在系统里**：校验器会拒绝负的时间位移（`ts_delay(x, -5)` 之类），因为那等于偷看未来。
 - **为什么需要**：前视偏差会让回测收益虚高到毫无意义。
 
 #### Point-in-time（PIT）/ 时点数据
 
 - **是什么**：每个数据点都记录"它在哪一天才真正可用"，回测时只使用该日期之前可用的数据。
-- **在系统里**：BRAIN 平台原生 PIT；Legacy 管线对 SEC 财报做了 `available_at` 过滤。
+- **在系统里**：BRAIN 平台原生 PIT，本系统不需要自己处理。
 - **为什么需要**：避免前视偏差。
 
 #### winsorize（缩尾处理）
 
 - **是什么**：把极端值压缩到某个分位数上（例如超过 99% 分位的值全部设为 99% 分位的值）。
-- **在系统里**：Legacy 的收益率先硬截断 `|r| ≤ 0.5`，再按截面 1% / 99% 分位裁剪。
+- **在系统里**：BRAIN 有 `winsorize(x, std=3)` 算子做截面缩尾；校验器允许它。
 - **为什么需要**：防止个别异常值主导统计结果。
 
 #### 分位数 / 分组（quantile）
 
 - **是什么**：把股票按因子值排序后等分成 N 组。
-- **在系统里**：Legacy 的 `quintile_returns` 用 5 分位，并要求**严格单调**（第 5 组收益 > 第 4 组 > ... > 第 1 组）。
+- **在系统里**：BRAIN 有 `quantile(x)` 算子把截面切成等分位；`ts_quantile(x, d)` 是时序版本。
 - **为什么需要**：单调性说明信号在整个取值范围上都有区分度，而不是只靠极端值。
 
 #### 中性化（neutralization）
@@ -391,37 +367,6 @@
 - **在系统里**：这是 BRAIN 模拟设置之一。本工作区挖出的因子基本都用 `SUBINDUSTRY`。
 - **为什么需要**：不中性化的话，你挖出来的可能只是"这个月科技股整体涨得好"，而不是真正的选股能力。
 - **例子**：因子值 1.0 的股票如果全是半导体公司，那它其实是在赌半导体行业，不是在选股。
-
-#### 风格暴露（style exposure）
-
-- **是什么**：组合在某个已知风险因子上的倾斜程度，比如"我是不是无意中承担了高 beta"或"我是不是在赌小盘股"。
-- **在系统里**：Legacy 的 `exposure.py` 构造 `beta_60` / `volatility_20` / `momentum_20` / `liquidity_20` 四个风格暴露，并提供截面中性化（逐日 OLS 回归取残差）。
-- **为什么需要**：确保你赚的钱来自你的信号，而不是来自已知的风险溢价。
-
-#### 因子择时（factor timing）
-
-- **是什么**：根据市场状态动态调整对某个因子的**投入比例**（比如预测下个月动量因子会失效，就降低动量因子的仓位）。
-- **在系统里**：**属于 Legacy 管线，已停止主推**（`timing_agent.py`、`factors/timing_dsl.py`）。
-- **为什么停止主推**：用户明确决定先专注单因子有效性，择时是下一个阶段的问题。
-
-#### 再平衡（rebalance）
-
-- **是什么**：定期调整持仓到新的目标权重。
-- **在系统里**：Legacy 用"每周五 / 每月最后一个交易日 / 每日"三种再平衡频率。
-
-#### 缓冲区规则（buffer rule）
-
-- **是什么**：换仓时留一段"缓冲带"。比如目标持仓是 top 50，但已经在持仓的股票只要还在 top 150 内就不卖。
-- **在系统里**：Legacy `portfolio.py` 用 `buffer_multiplier = 3.0`，即 `round(K × 3.0)`。
-- **为什么需要**：大幅降低换手率和交易成本。
-
-#### Alpha191
-
-- **是什么**：国泰君安证券 2017 年研报《基于短周期价量特征的多因子选股体系》里提出的 191 个公式化因子，纯用 OHLCV（开高低收量）数据。
-- **在系统里**：Legacy 的 `factors/alpha191.py` 手工转写了其中 50 条，并作为**去冗余基准** —— 候选因子与 Alpha191 库的最大平均相关必须 ≤ 0.70。
-- **为什么需要**：如果你的因子和这 191 个经典因子高度相关，说明你没发明新东西。
-
----
 
 ### 2.2 WorldQuant BRAIN 平台概念
 
@@ -463,7 +408,7 @@
 
 - **是什么**：因子在哪些股票上计算和交易。
 - **在系统里**：`TOP500` / `TOP1000` / `TOP3000` —— 美国市场**流动性最好的**前 500 / 1000 / 3000 只股票。**这是 point-in-time 的**（每天按当日流动性重新排），**不是**标普 500 成分股。
-- **为什么需要**：这是本项目把主线从本地迁到 BRAIN 的核心原因 —— Legacy 用的是标普 500，和 BRAIN 的 TOP3000 完全是两批股票。
+- **为什么需要**：股票池口径必须唯一。BRAIN 的 TOP3000 是它自己的活跃美股池，换成任何本地股票池都对不上。
 - **注意**：`brain-prepare-robustness` 的默认 universe 是 `TOP1000`，而 `brain-scan` / `brain-mutate` 默认 `TOP3000`。请显式指定。
 
 #### 延迟（delay）
@@ -619,7 +564,7 @@
 
 - **是什么**：t 统计量 = 均值 / 标准误，衡量"这个均值不是 0"有多可信。p 值是"如果真实均值为 0，观察到这么极端结果的概率"。
 - **在系统里**：`statistics.py::t_statistic`（`mean / (std/√n)`）和 `two_sided_pvalue`（`erfc(|t|/√2)`）。
-- **Legacy 管线**用的是 IC 的 t 统计量，门槛 99% 显著性（临界值 2.5758）。
+- **在系统里**：`statistics.py` 用 t 统计量算 p 值，再经 BH 校正成 q 值。
 - **为什么需要**：DSR 和 FDR 都要先有 p 值。
 
 #### 偏度（skewness）/ 峰度（kurtosis）
@@ -689,7 +634,7 @@
 - **全称**：Ordinary Least Squares
 - **中文**：普通最小二乘
 - **是什么**：最基础的线性回归，最小化残差平方和。
-- **在系统里**：`pool.py` 用 `np.linalg.lstsq` 做 `新因子 ~ 1 + 池内因子` 的回归；Legacy 的 `exposure.py` 用它做截面中性化。
+- **在系统里**：`pool.py` 用 `np.linalg.lstsq` 做 `新因子 ~ 1 + 池内因子` 的回归，取残差算残差夏普。
 - **关键性质**：OLS 残差的均值恒为 0（因为有截距项）。这就是为什么残差夏普必须用截距算。
 
 #### 截距（intercept）/ R²
@@ -759,15 +704,6 @@
 - **为什么需要**：LLM 会生成语法错误的、用了不存在字段的、偷看未来的表达式。让它们进 BRAIN 只会浪费模拟配额。
 - **关键设计**：校验器**独立于生成器**。如果用 LLM 检查 LLM，两个模型可能犯同样的错误。
 - **例子**：它会拒绝 `ts_delay(x, -5)`（负位移 = 前视偏差）、拒绝 `mean(x, 20)`（本地 DSL 算子，BRAIN 用 `ts_mean`）、拒绝 `anl4_total_rec`（非 MATRIX 字段）。
-
-#### AST（Abstract Syntax Tree）
-
-- **全称**：Abstract Syntax Tree
-- **中文**：抽象语法树
-- **是什么**：把代码解析成树形结构，每个节点是一个语法元素（函数调用、二元运算、变量名……）。
-- **在系统里**：Legacy 的 `factors/dsl.py` 用 `ast.parse(mode="eval")` 配合**节点白名单**求值因子 —— 这是安全的，不是 `eval()`（`eval` 可以执行任意 Python 代码，很危险）。`ast_features.py` 用子树签名算相似度。
-- **为什么需要**：白名单机制保证用户写的公式只能访问指定的字段和算子，不能执行任意代码（安全）。
-- **限制**：Legacy DSL 拒绝超过 **80 个 AST 节点**的表达式，防止过度复杂的公式。
 
 #### 白名单（whitelist）
 
@@ -851,14 +787,6 @@
 - **温度**：控制输出随机性。0.0 最确定，0.7 较发散。系统里：校验/打分类用 0.0，生成类用 0.7–0.8。
 - **token**：模型处理文本的单位，约 4 个字符一个。计费按 token 算。
 - **在系统里**：见 `agents/deepseek.py`。
-
-#### 沙箱 / 安全求值
-
-- **是什么**：在受限环境里执行用户提供的代码，防止它做危险操作。
-- **在系统里**：Legacy 的 `dsl.py` 用 AST 白名单，不是 `eval()`。校验器是纯正则 + 字符串分析，不执行任何代码。
-- **为什么需要**：因子表达式来自 LLM（不可信输入），必须保证它不能执行任意代码。
-
----
 
 ### 2.5 本系统自己造的概念
 
@@ -1212,28 +1140,26 @@ python -m alpha_agent.cli brain-feedback --alpha-id 0mGZrdJ1 --decision reject \
 
 ---
 
-## 4. 系统定位与两条管线
+## 4. 系统定位
 
-| | **BRAIN 主线**（当前主推） | **Legacy 本地管线**（历史资产） |
-|---|---|---|
-| 代码位置 | `alpha_agent/brain/` | `alpha_agent/{data,factors,agents,backtest,evaluation}/` |
-| 股票池 | BRAIN `TOP3000 / TOP1000 / TOP500`（约 3000 只最活跃美股，point-in-time） | S&P 500 历史成分股（`fja05680/sp500` 快照） |
-| 因子语言 | BRAIN Fast Expression | 自研安全 DSL（AST 白名单） |
-| 回测引擎 | **BRAIN 平台**（本系统不重算） | 本地 pandas 回测 |
-| 净值曲线 | `1 + 累计PnL / 账面规模`（**多空** alpha 权重组合，**不是**纯多头 NAV） | 本地等权 top-K **纯多头** NAV |
-| 评价指标 | Sharpe / Fitness / 换手 / BRAIN 检查 | IC / RankIC / ICIR / t 统计量 / 分位单调性 |
-| 目标 | 单因子有效性 + 对已提交因子池的边际贡献 | 多因子组合 + 因子择时 |
-| 状态 | **活跃维护** | 保留但不再主推 |
+本系统只做一件事：**在 WorldQuant BRAIN 上挖单因子**。
 
-两条管线共用同一个 CLI 入口（`python -m alpha_agent.cli`）、同一个 HTTP 服务和同一个 artifacts 根目录。
+| 维度 | 做法 |
+|---|---|
+| 股票池 | BRAIN `TOP3000 / TOP1000 / TOP500`（约 3000 只最活跃美股，point-in-time） |
+| 因子语言 | BRAIN Fast Expression |
+| 回测引擎 | **BRAIN 平台**（本系统不重算回测） |
+| 净值曲线 | `1 + 累计PnL / 账面规模`（**多空** alpha 权重组合，**不是**纯多头 NAV） |
+| 评价指标 | Sharpe / Fitness / 换手 / BRAIN 提交检查 |
+| 目标 | 单因子有效性 + 对已提交因子池的边际贡献 |
 
-**为什么放弃本地多因子主线**：
+**为什么把回测完全交给 BRAIN**：
 
-1. **股票池不一致** —— 本地是标普 500（约 500 只），BRAIN 是 TOP3000（约 3000 只最活跃美股）。完全是两批股票。
-2. **净值曲线口径不一致** —— 本地是纯多头等权 NAV，BRAIN 是多空 alpha 权重累计 PnL。两者的数字不能互相印证。
-3. **判据不统一** —— 本地用自己的 IC 门槛，BRAIN 用自己的提交检查。两套标准容易打架。
+1. **股票池口径唯一** —— BRAIN 的 TOP3000 是 point-in-time 的活跃美股池，任何本地股票池都会和它对不上。
+2. **净值曲线口径唯一** —— BRAIN 是多空 alpha 权重的累计 PnL，与纯多头 NAV 不是一回事，两者的数字不能互相印证。
+3. **判据唯一** —— "因子是否有效"只有一个权威答案：**BRAIN 自己的提交检查**。
 
-统一到 BRAIN 之后，"因子是否有效"只有一个权威判据 —— **BRAIN 自己的提交检查**。
+系统负责的是回测之外的一切：候选生成、静态校验、排队、结果摄入、治理评估、看板，以及决定下一步做什么的自主层。
 
 ---
 
@@ -1319,57 +1245,58 @@ python -m alpha_agent.cli brain-feedback --alpha-id 0mGZrdJ1 --decision reject \
 ```
 .
 ├── alpha_agent/
-│   ├── cli.py                    # 统一 CLI 入口（40 个子命令）
-│   ├── config.py                 # PROJECT_ROOT / PATHS / 外部数据源 URL
-│   ├── server.py                 # HTTP 看板 + 控制 API（ThreadingHTTPServer）
-│   ├── dashboard.py              # Legacy 看板生成（plotly）
-│   ├── scheduler.py              # Legacy 挖掘调度器（3 种模式 + 预算控制）
-│   ├── robustness.py             # Legacy 稳健性变体生成与评估
-│   ├── adoption.py               # Legacy 采纳评审（量化 → 文献 → 稳健性）
+│   ├── cli.py                    # 统一 CLI 入口（18 个子命令）
+│   ├── config.py                 # PROJECT_ROOT / PATHS
+│   ├── server.py                 # BRAIN 看板 HTTP 服务
 │   │
-│   ├── brain/                    # ★ BRAIN 主线
-│   │   ├── agent.py              # DeepSeek Fast Expression 生成器
-│   │   ├── operators.py          # ★ BRAIN 算子权威目录（含 arity / 关键字参数 / rettype 表 / 权限标记）
-│   │   ├── feasibility.py        # ★ fitness 公式复现与反推、可行性闸门、修复进展判定
-│   │   ├── repair.py             # ★ 规范形状 + 修复杠杆顺序 + 测量修正
-│   │   ├── correlate.py          # ★ 每日 PnL 相关性闸门 + 通过候选互相关分组
-│   │   ├── family_ledger.py      # ★ 字段级结论账本（probed / killed / promoted）
-│   │   ├── planner.py            # ★ 关闭 → 提升 → 修复 → 探测 的规划器
-│   │   ├── shapes.py             # ★ LLM 形状骨架提议 + 骨架校验
-│   │   ├── autonomy.py           # ★ 自主循环入口（brain-autonomy）
-│   │   ├── structure.py          # ★ 确定性结构标注器（成功记忆的基础）
-│   │   ├── success_memory.py     # ★ 结构层成功归纳 + 饱和度追踪
-│   │   ├── fields.py             # 字段目录：归一化 / 语义标签 / 可用性筛选
-│   │   ├── verifier.py           # 独立静态校验器
-│   │   ├── mutation.py           # 机制级变异（信号源 × 变换 × 关系）
-│   │   ├── scan.py               # 语义字段扫描 + 混合扫描
-│   │   ├── iteration.py          # 失败记忆驱动的迭代候选
-│   │   ├── allocator.py          # 因子池感知 UCB 分配器
-│   │   ├── robustness.py         # BRAIN 数值网格变体 + OOS 作业构建
-│   │   ├── literature.py         # BRAIN 文献评审（学术 + 公开研报）
-│   │   ├── evidence.py           # 主张级证据图（claim graph）
-│   │   ├── statistics.py         # DSR / BH-FDR / PBO
-│   │   ├── stress.py             # 成本 / regime / 尾部 / 容量压力
-│   │   ├── pool.py               # 因子池边际贡献与残差 alpha
-│   │   ├── failures.py           # 失败码定义 + 分类器
-│   │   ├── failure_memory.py     # 失败记忆聚合 + prompt 反馈
-│   │   ├── feedback.py           # 人工反馈（approve / reject / hold）
-│   │   ├── hashing.py            # 规范化哈希 + 模拟缓存
-│   │   ├── lineage.py            # 谱系图（显式边 + 骨架推断边）
-│   │   ├── ledger.py             # 搜索账本（JSONL，append-only）
-│   │   ├── store.py              # registry 读写 + 浏览器导出摄入
-│   │   └── dashboard.py          # BRAIN 单因子看板
+│   ├── agents/
+│   │   ├── deepseek.py           # DeepSeek 客户端 + 用量记账
+│   │   └── literature.py         # OpenAlex / 公开研报检索（被 brain/literature.py 复用）
 │   │
-│   ├── agents/                   # Legacy：DeepSeek 客户端 / 因子 agent / 进化搜索 / 文献 / 择时
-│   ├── data/                     # Legacy：S&P 500 / Yahoo / SEC / FRED / 行业 / 数据质量
-│   ├── factors/                  # Legacy：安全 DSL / Alpha191 / AST 特征 / 风格暴露 / 择时 DSL
-│   ├── backtest/                 # Legacy：组合回测 / 多因子 / 基线
-│   └── evaluation/               # Legacy：IC 指标 / 组合指标
+│   └── brain/                    # ★ 全部核心逻辑
+│       ├── operators.py          # ★ BRAIN 算子权威目录（arity / 关键字参数 / rettype 表 / 权限标记）
+│       ├── verifier.py           # 独立静态校验器（不依赖 LLM）
+│       ├── fields.py             # 字段目录：归一化 / 语义标签 / 可用性筛选
+│       │
+│       ├── agent.py              # DeepSeek Fast Expression 生成器
+│       ├── mutation.py           # 机制级变异（信号源 × 变换 × 关系）
+│       ├── scan.py               # 语义字段扫描 + 混合扫描
+│       ├── iteration.py          # 失败记忆驱动的迭代候选
+│       ├── allocator.py          # 因子池感知 UCB 分配器
+│       │
+│       ├── feasibility.py        # ★ fitness 公式复现与反推、可行性闸门、修复进展判定
+│       ├── repair.py             # ★ 规范形状 + 修复杠杆顺序 + 测量修正
+│       ├── correlate.py          # ★ 每日 PnL 相关性闸门 + 通过候选互相关分组
+│       ├── family_ledger.py      # ★ 字段级结论账本（probed / killed / promoted）
+│       ├── planner.py            # ★ 关闭 → 提升 → 修复 → 探测 的规划器
+│       ├── shapes.py             # ★ LLM 形状骨架提议 + 骨架校验
+│       ├── autonomy.py           # ★ 自主循环入口（brain-autonomy）
+│       │
+│       ├── structure.py          # ★ 确定性结构标注器（成功记忆的基础）
+│       ├── success_memory.py     # ★ 结构层成功归纳 + 饱和度追踪
+│       ├── failure_memory.py     # 失败记忆聚合 + prompt 反馈
+│       ├── failures.py           # 失败码定义 + 分类器
+│       │
+│       ├── robustness.py         # BRAIN 数值网格变体 + OOS 作业构建
+│       ├── statistics.py         # DSR / BH-FDR / PBO
+│       ├── stress.py             # 成本 / regime / 尾部 / 容量压力
+│       ├── pool.py               # 因子池边际贡献与残差 alpha
+│       ├── literature.py         # BRAIN 文献评审（学术 + 公开研报）
+│       ├── evidence.py           # 主张级证据图（claim graph）
+│       ├── feedback.py           # 人工反馈（approve / reject / hold）
+│       │
+│       ├── hashing.py            # 规范化哈希 + 模拟缓存
+│       ├── lineage.py            # 谱系图（显式边 + 骨架推断边）
+│       ├── ledger.py             # 搜索账本（JSONL，append-only）
+│       ├── store.py              # registry 读写 + 浏览器导出摄入
+│       └── dashboard.py          # BRAIN 单因子看板
 │
-├── tests/                        # 46 个测试文件，168 个用例
-├── configs/stage0.json           # Legacy Stage 0 配置（数据源 / 默认区间 / 成本）
+├── tests/                        # 23 个测试文件，126 个用例
+├── .github/workflows/pytest.yml  # CI：Python 3.11 / 3.12 / 3.13
 ├── requirements.txt
-├── .gitignore                    # 忽略 data/raw、data/processed、artifacts、.env
+├── LICENSE                       # MIT
+├── .gitattributes                # 统一 LF
+├── .gitignore                    # 忽略 artifacts、data、.env、__pycache__、*.pdf
 └── README.md
 ```
 
@@ -1400,9 +1327,7 @@ artifacts/
 │   ├── browser_export_*.json     # 浏览器会话导出的原始数据
 │   └── dashboard.html            # 单因子看板
 │
-├── agent_runs/                   # Legacy：因子 agent / 进化 / 采纳 / 择时 / DeepSeek 用量
-├── scheduler/                    # Legacy：state.json / scheduler.log / events.jsonl
-└── *.csv *.json                  # Legacy：数据下载汇总 / 覆盖率 / 组合回测
+└── agent_runs/                   # DeepSeek 用量日志（deepseek_usage.jsonl）
 ```
 
 ---
@@ -1425,19 +1350,19 @@ requests>=2.31
 pytest>=8.0
 ```
 
-> ⚠️ **已知缺口**：看板生成（`alpha_agent/dashboard.py`、`alpha_agent/brain/dashboard.py`）依赖 `plotly`，但 `requirements.txt` 里没有它。跑 `build-dashboard` / `build-brain-dashboard` / `serve-dashboard` 之前需要额外 `pip install plotly`。详见 [第 17 节](#17-开源前清理清单)。
+> 看板生成（`brain/dashboard.py`）依赖 `plotly`，已列入 `requirements.txt`。
 
 ### 7.2 环境变量
 
 | 变量 | 是否必需 | 用途 |
 |---|---|---|
 | `DEEPSEEK_API_KEY` | BRAIN 主线必需 | LLM 生成 / 文献评审 / 主张分解与打分 |
-| `DEEPSEEK_BUDGET_RMB` | 可选 | 调度器预算上限，默认 `18.0` |
-| `FRED_API_KEY` | Legacy 可选 | 有 key 走 FRED API，无 key 回退到 CSV 端点 |
+| `DEEPSEEK_BUDGET_RMB` | 可选 | DeepSeek 预算上限，默认 `18.0` |
+| `SEC_CONTACT_EMAIL` | 用 SEC 时必需 | SEC 要求 User-Agent 带真实联系方式，否则会被限流 |
 | `OPENALEX_API_KEY` | 可选 | 提升 OpenAlex 速率限制 |
 | `OPENALEX_MAILTO` | 可选 | OpenAlex 礼貌池（polite pool） |
 
-**本仓库不包含任何密钥。** 密钥只从环境变量读取（`agents/deepseek.py:41`、`data/fred.py:149`、`agents/literature.py:30-35`）。
+**本仓库不包含任何密钥。** 密钥只从环境变量读取（`agents/deepseek.py`、`agents/literature.py`、`data/sec.py`）。
 
 Windows 用户级环境变量设置示例（**不要把 key 写进项目文件**）：
 
@@ -1473,23 +1398,16 @@ python -m alpha_agent.cli --help
 
 绑定地址默认 `127.0.0.1`（loopback，只有本机能访问）。
 
-> ⚠️ **安全提示**：这个 HTTP 服务**没有任何认证**。如果绑定到非 loopback 地址会打印警告（`server.py:172-173`）。**绝不能暴露到公网** —— 任何人都能启动/停止调度器。
+> ⚠️ **安全提示**：这个 HTTP 服务**没有任何认证**。如果绑定到非 loopback 地址会打印警告。**绝不能暴露到公网。**
 
 ### 8.2 HTTP 路由
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | `/` `/dashboard.html` `/index.html` | 优先返回 BRAIN 看板；不存在则回退 Legacy 看板 |
-| GET | `/brain` `/brain.html` | BRAIN 单因子看板 |
-| GET | `/legacy` `/legacy.html` | Legacy 多因子看板 |
+| GET | `/` `/brain` `/brain.html` `/dashboard.html` `/index.html` | BRAIN 单因子看板 |
 | GET | `/api/health` | 健康检查 `{"ok": true, "time": ...}` |
-| GET | `/api/status` | Legacy 调度器状态 |
 | GET | `/api/brain/summary` | BRAIN 注册表摘要：`count` / `effective` / `active` / `with_pnl` |
 | POST | `/api/brain/rebuild` | 重新生成 BRAIN 看板 |
-| POST | `/api/rebuild-dashboard` | 重新生成 Legacy 看板 |
-| POST | `/api/scheduler/start` | 启动 Legacy 调度器，body `{"mode": "...", "quota": 0-50}` |
-| POST | `/api/scheduler/stop` | 停止调度器 |
-| POST | `/api/run-once` | 手动跑一个挖掘周期 |
 
 请求体限制 1 MB，必须是 JSON object（`server.py:71-80`）。
 
@@ -1515,10 +1433,6 @@ python -m alpha_agent.cli --help
 | Crossref | `https://api.crossref.org/works` | 学术文献检索（OpenAlex 限流时回退） | 无 |
 | DuckDuckGo Lite | `https://lite.duckduckgo.com/lite/` | 公开研报检索（主） | 无 |
 | Bing RSS | `https://www.bing.com/search?format=rss` | 公开研报检索（回退）。RSS 是一种机器可读的网页更新订阅格式，这里被当作免 API key 的搜索结果源 | 无 |
-| Yahoo Finance | `https://query1.finance.yahoo.com/v8/finance/chart/{ticker}` | Legacy 价格 | 无 |
-| SEC EDGAR | `https://data.sec.gov/{submissions,api/xbrl/companyfacts}/CIK{cik}.json` | Legacy 基本面 | 无（需 User-Agent） |
-| FRED | `https://api.stlouisfed.org/fred/series/observations` 或 `https://fred.stlouisfed.org/graph/fredgraph.csv` | Legacy 宏观 | 可选 key |
-| S&P 500 成分 | `https://raw.githubusercontent.com/fja05680/sp500/master/...csv` | Legacy 股票池 | 无 |
 
 ---
 
@@ -2640,7 +2554,7 @@ FAST_DESCRIPTION = re.compile(r"return|percent change|pct|intraday|minute|price"
 | `brain-statistics` | `--registry` | 重算统计 / 压力 / 池指标并写回 registry |
 | `brain-ledger` | 无 | stdout 账本摘要 |
 | `build-brain-dashboard` | `--registry`、`--dashboard` | registry → `brain/dashboard.html` |
-| `serve-dashboard` | `--host 127.0.0.1`、`--port 8765`、`--resume`、`--brain-dashboard` | 启动 HTTP 服务 |
+| `serve-dashboard` | `--host 127.0.0.1`、`--port 8765`、`--brain-dashboard` | 启动 BRAIN 看板 HTTP 服务 |
 
 > ⚠️ `brain-prepare-robustness` 的默认 `--universe` 是 **`TOP1000`**，而 `brain-scan` / `brain-mutate` 默认 `TOP3000`。**请显式指定以免混淆。**
 
@@ -2774,128 +2688,38 @@ async () => {
 
 ---
 
-## 14. Legacy 本地 S&P 500 管线
-
-> ⚠️ 这条管线保留作为历史资产与对照实验，**不再是主推方向**。它的股票池与净值口径与 BRAIN 不一致。
-
-### 14.1 数据层
-
-| 来源 | 端点 | 落地文件 |
-|---|---|---|
-| S&P 500 历史成分 | `fja05680/sp500` CSV | `data/raw/sp500_history.csv` |
-| 价格 | Yahoo chart v8 | `data/raw/prices/{TICKER}.parquet` + `.json` + `.missing.json` |
-| 基本面 | SEC `company_tickers.json` / `submissions` / `companyfacts` | `data/raw/sec/{CIK}/...` |
-| 宏观 | FRED（12 个序列：DGS2、DGS10、T10Y2Y、BAMLH0A0HYM2、BAMLC0A0CM、VIXCLS、M2SL、CPIAUCSL、UNRATE、PAYEMS、INDPRO、UMCSENT） | `data/raw/fred/{SERIES}.parquet` |
-
-**处理后**（`data/processed/`）：`universe_snapshots.parquet`、`universe_intervals.parquet`、`security_master.parquet`、`price_panel.parquet`、`pit_fundamentals.parquet`、`macro_panel.parquet`、`macro_series.parquet`、`security_sector.parquet`、`market_state.parquet`。
-
-**Point-in-time 处理**：
-
-- SEC facts 用 `filed → available_at`，只保留 10-K / 10-Q / 10-K-A / 10-Q-A / 20-F / 40-F；`fundamentals_as_of` 过滤 `available_at <= as_of` 并按 `(concept, unit, period_end)` 取最新。
-- 股票池用 `[valid_from, valid_to)` 区间，`valid_to = NaT` 表示当前成分。**注意**：CSV 里没有公告日，`announced_date` 恒为 NaT，所以 **PIT 只在生效日精确，没有公告提前期**。
-- 行业分类**不是 PIT**（`pit_status = "static_sic_proxy"`），用 SIC 关键词映射到 11 个类 GICS 行业。
-
-**价格卫生**：404 / 空响应缓存 30 天到 `.missing.json`；429 / 5xx 三次指数退避重试；`adjclose` 缺失或 ≤ 0 时回退 `close` 并打 `adjclose_fallback` 标记。收益率 winsorize：硬截断 `|r| ≤ 0.5`，再按截面 1%/99% 分位裁剪。
-
-### 14.2 因子 DSL
-
-`factors/dsl.py` 是一个 **`ast.parse(mode="eval")` 白名单**，不是 `eval()`（`eval` 能执行任意 Python 代码，很危险）。
-
-- 字段：`open, high, low, close, adjclose, volume, vwap, returns`（`vwap` 是 `(H+L+C)/3` 代理）
-- 算子：`rank(x)`（截面百分位 − 0.5）、`zscore(x)`、`delay(x,n)`、`delta(x,n)`、`mean/std/sum/min/max(x,n)`（滚动，`min_periods = max(1, n//2)`）、`corr(x,y,n)`、`cov(x,y,n)`、`abs/log/sign(x)`
-- 算术：`+ - * / **`、一元 `+/-`；除以面板 0 → NaN
-- **拒绝**：白名单外任何 AST 节点、关键字参数、非数值常量、未知名称、**超过 80 个 AST 节点**
-- 输出必须是 DataFrame；±inf → NaN
-
-`factors/timing_dsl.py` 同构，但作用在 `pd.Series`（20 个市场状态字段），`rank` / `zscore` 变成滚动版本，另加 `ema(x,n)`。
-
-`factors/alpha191.py`：50 个手工转写的 JoinQuant Alpha191 公式（纯 OHLCV），带家族标签（reversal / momentum / volume_price / vwap / liquidity / range / trend / price_action）。`build_alpha191_library` 在 550 天预热窗口上求值，存**截面百分位**，按表达式+日期+数据指纹的 SHA-256 清单缓存到 `alpha191_cache/{start}_{end}/{name}.parquet`。`alpha191_correlations` 返回与各基准的最大 |平均日度秩相关|。
-
-`factors/ast_features.py`：规范化子树签名（常量折叠为 `#`）、Jaccard 相似度 `ast_similarity`、`FrequentSubtreeTracker`（出现 ≥3 次的 top-8 主题作为 prompt 里的 `forbidden` 词，并给 `novelty` 分）。
-
-`factors/exposure.py`：`build_style_exposures` 构造 `beta_60` / `volatility_20`（年化）/ `momentum_20` / `liquidity_20`（log 20 日成交额）；`neutralize_cross_section` 逐日 OLS（截距 + 风格暴露 + 行业哑变量），要求 ≥50 个完整观测。
-
-### 14.3 评估与回测
-
-**IC horizon = t+1。** `forward_returns = panels["returns"].shift(-1)`。日度截面 Pearson IC 与 Spearman RankIC。
-
-`factor_metrics` 输出 ic / icir / rank_ic / rank_icir / n_days，加 IC 与 RankIC 的 t 统计量、双侧 p 值、99% 显著性（临界值 `IC_TSTAT_99 = 2.5758293035489004`）。
-
-`quintile_returns`：5 分位、≥50 只、≥20 天，报告严格单调性与 Q5−Q1 价差。
-
-`_topk_excess_metrics`：top-K（`K = max(1, min(50, n_cols // 10))`）等权收益减等权市场，年化 + Sharpe + 胜率。
-
-**Legacy 接受门槛（按顺序）**：≥20 有效日 → 覆盖率 ≥ 0.5 → 非冗余（最大相关 < 0.99）→ IC > 0 且 RankIC > 0 → **IC t 统计量 ≥ 2.5758** → ≥20 分位日 → **分位严格单调**（方向与 IC 符号一致）→ **Alpha191 最大 |平均相关| ≤ 0.70** → ICIR > 0 → 多头 top-K 超额 Sharpe > 0。
-
-评分：`0.35·rank_ic + 0.35·excess_sharpe + 0.15·ic + 0.05·min(t,4)/4 − 0.02·complexity/80 − 0.15·max_corr − 0.15·alpha191_corr`
-
-**组合回测**（`backtest/portfolio.py`）：top-K 等权；在 W-FRI / M 周期最后交易日或每日再平衡；**缓冲区规则**（已在持仓的只要还在 top `round(K × buffer_multiplier)` 内就保留）；`holding_bonus` 给在持仓者排名加分以降换手。NAV 从 1.0 起，权重按已实现收益漂移，成本 `turnover × cost_bps / 10000` 乘性扣减。
-
-择时信号：20 日 zscore → 平均 → `0.5 + 0.5·tanh` → `min_exposure` 缩放 → 5 日平滑 → **滞后一天**。
-
-**多因子**（`backtest/multifactor.py`）：单因子秩 × **ICIR 风险预算**（滚动 60 日 IC 均值/标准差，滞后一天，clip 到 [0, 0.5]，归一化，等权回退，20 次迭代上限再分配）。默认 top_k 50、成本 10 bps、月度再平衡、buffer 3.0、min_exposure 0.5、holding_bonus 0.05、ic_window 60。
-
-### 14.4 Agent
-
-- `run-factor-agent`：一次 DeepSeek JSON 调用（temp 0.7、3000 tokens）产出 `{hypothesis, expression, family, rationale}`，然后评估。输出 `proposal_raw.json` / `candidates.json` / `evaluation.csv` / `run_summary.json`。
-- `run-evolution`：**MCTS 风格 UCT**（蒙特卡洛树搜索的上置信界树）。节点价值 = `sigmoid(score)`；父节点选择最大化 `value + 1.2·√(ln(total_visits)/visits)`；扩展时把父节点指标 + 8 个 forbidden 主题 + 反馈注入 prompt（temp 0.8）；重复或 `ast_similarity ≥ 0.98` 的表达式被拒；接受的子节点按 `0.1·(1 − novelty)` 惩罚；回传时沿树递增访问数。
-- `literature`：OpenAlex 检索 + 三步 LLM（综合假设 → 3 条 query → 打分）。两条确定性覆盖：≥3 支持且 0 矛盾 → 地板 0.60；≤1 支持且有矛盾 → 封顶 0.35。无证据 → 0.0 / reject。
-- `timing_agent`：目标是 `factor_top50_excess_return` 的 **5 日前向和**（`rolling(5).sum().shift(-4)`）。门槛：覆盖率 ≥ 0.8、非常数、`valid_corr_5d > 0.02` 且 Spearman > 0、策略 Sharpe > 0。
-
-### 14.5 调度器
-
-`MiningScheduler`：3 种模式 —— `continuous`、`market_hours`（默认窗口 09:00–15:00；`market_weekdays_only` 默认为 False，**周末不排除**）、`daily_quota`。
-
-状态文件 `artifacts/scheduler/state.json`（原子写），另加 `scheduler.log` 与 `scheduler_events.jsonl`。周期冷却默认 60 秒（下限 1 秒）；quota 统计"每日采纳因子数"，午夜重置。
-
-预算来自 `DEEPSEEK_BUDGET_RMB`（默认 18.0）。没有 `DEEPSEEK_API_KEY` 时拒绝启动；预算耗尽时停止。
-
-### 14.6 稳健性与采纳
-
-`robustness.py`：扰动**每个**数值常量（|value| ≥ 1e-3）× {0.6, 0.8, 1.2, 1.4}，整数四舍五入且下限 1，枚举笛卡尔积至 `max_variants`。通过条件：≥3 变体、≥70% 变体验证 IC 为正、≥70% 变体验证 top-50 Sharpe 为正、base OOS IC **且** RankIC > 0、base OOS top-50 Sharpe > 0、≥70% 变体 OOS Sharpe 为正。
-
-`adoption.py`：**闸门顺序严格为 量化 → 文献 → 稳健性**。文献门槛默认 0.6。
-
-### 14.7 Legacy 引导缺口
-
-以下三个文件被读取但**没有任何命令写入**，需要手工准备，否则 `build-dashboard` / `run-unified-backtest` / `run-multifactor-backtest` / `run-evolution` 会失败：
-
-- `artifacts/data_stage1_summary.json`
-- `artifacts/agent_runs/timing_best_summary.json`
-- `artifacts/agent_runs/best_factor_summary.json`（首次采纳评审之前）
-
----
-
-## 15. 测试
+## 14. 测试
 
 ```bash
 python -m pytest -q
-# 168 passed
+# 126 passed
 ```
 
-46 个测试文件，覆盖：
+23 个测试文件，约 5 秒跑完。**不依赖 `artifacts/`** —— 全部用 `tmp_path` 夹具，所以干净克隆（无 `artifacts/`、无 `data/`）下也能全绿。
 
 | 领域 | 测试文件 |
 |---|---|
-| BRAIN 核心 | `test_brain_store.py`、`test_brain_hashing.py`、`test_brain_lineage.py`、`test_brain_ledger.py`、`test_brain_verifier.py`、`test_brain_fields.py` |
+| 存储与哈希 | `test_brain_store.py`、`test_brain_hashing.py`、`test_brain_lineage.py`、`test_brain_ledger.py` |
+| 校验与字段 | `test_brain_verifier.py`、`test_brain_fields.py`、`test_brain_operators.py`（若存在） |
 | 自主层 | `test_brain_autonomy.py`（fitness 公式复现、两阶段判定、杠杆顺序、形状骨架校验、相关性闸门、账本持久化、作业 decay 保留） |
-| BRAIN 评估 | `test_brain_statistics.py`、`test_brain_stress_pool.py`、`test_brain_failures.py`、`test_brain_robustness.py` |
-| BRAIN 生成 | `test_brain_mutation.py`、`test_brain_scan.py`、`test_brain_iteration.py`、`test_brain_literature.py` |
-| Legacy | `test_dsl.py`、`test_factor_metrics.py`、`test_portfolio.py`、`test_multifactor.py`、`test_robustness.py`、`test_evolution.py`、`test_literature.py`、`test_universe.py`、`test_prices.py`、`test_sec.py`、`test_fred.py`、`test_quality.py`、`test_scheduler.py`、`test_timing_agent.py`、`test_timing_dsl.py`、`test_exposure.py`、`test_evaluation_gates.py`、`test_dashboard.py` 等 |
+| 评估 | `test_brain_statistics.py`、`test_brain_stress_pool.py`、`test_brain_failures.py`、`test_brain_robustness.py`、`test_brain_evidence.py` |
+| 生成 | `test_brain_mutation.py`、`test_brain_scan.py`、`test_brain_iteration.py`、`test_brain_agent.py`、`test_brain_allocator_feedback.py` |
+| 记忆 | `test_brain_failure_memory.py`、`test_brain_success_memory.py` |
+| 看板与 LLM | `test_brain_dashboard.py`、`test_brain_literature.py`、`test_deepseek.py`、`test_literature.py` |
 
 ---
 
-## 16. 参考文献
+## 15. 参考文献
 
-### 16.1 Agent 驱动的因子挖掘
+### 15.1 Agent 驱动的因子挖掘
 
 | 论文 | 与本系统的关系 |
 |---|---|
 | Li, Y., Yang, X., Yang, X., Xu, M., Wang, X., Liu, W., Bian, J. (2025). **R&D-Agent-Quant: A Multi-Agent Framework for Data-Centric Factors and Model Joint Optimization.** NeurIPS 2025. [arXiv:2505.15155](https://arxiv.org/abs/2505.15155) | 五单元 factor/model R&D 闭环、知识森林、contextual bandit 调度 —— 本系统"失败记忆 → 修复动作 → 下一轮生成"的设计同源 |
 | Yang, X., Chen, H., Wang, H., Ye, Z., Shen, X., Yang, X., Liu, W., Bian, J. (2024). **Collaborative Evolving Strategy for Automatic Data-Centric Development (Co-STEER).** [arXiv:2407.18690](https://arxiv.org/abs/2407.18690) | 调度 + 实现能力协同进化 |
-| Tang, Z., Chen, Z., Yang, J., Mai, J., Zheng, Y., Wang, K., Chen, J., Lin, L. (2025). **AlphaAgent: LLM-Driven Alpha Mining with Regularized Exploration to Counteract Alpha Decay.** [arXiv:2502.16789](https://arxiv.org/abs/2502.16789) | AST 原创性、假设-因子一致性、复杂度控制 —— 直接对应本系统 Legacy 的 `ast_features.py` 与 `verifier.py` 复杂度告警 |
+| Tang, Z., Chen, Z., Yang, J., Mai, J., Zheng, Y., Wang, K., Chen, J., Lin, L. (2025). **AlphaAgent: LLM-Driven Alpha Mining with Regularized Exploration to Counteract Alpha Decay.** [arXiv:2502.16789](https://arxiv.org/abs/2502.16789) | AST 原创性、假设-因子一致性、复杂度控制 —— 对应本系统 `verifier.py` 的复杂度告警 |
 | Shi, H., Song, W., Zhang, X., Shi, J., Luo, C., Ao, X., Arian, H., Seco, L. (2024). **AlphaForge: A Framework to Mine and Dynamically Combine Formulaic Alpha Factors.** AAAI 2025. [arXiv:2406.18394](https://arxiv.org/abs/2406.18394) | 公式化因子生成 + 动态组合 |
-| Shi, Y., Duan, Y., Li, J. (2025). **Navigating the Alpha Jungle: An LLM-Powered MCTS Framework for Formulaic Factor Mining.** [arXiv:2505.11122](https://arxiv.org/abs/2505.11122) | LLM + MCTS + 多维回测反馈 + 高频子树规避 —— 对应 Legacy `evolution.py` 与 `ast_features.py` |
+| Shi, Y., Duan, Y., Li, J. (2025). **Navigating the Alpha Jungle: An LLM-Powered MCTS Framework for Formulaic Factor Mining.** [arXiv:2505.11122](https://arxiv.org/abs/2505.11122) | LLM + MCTS + 多维回测反馈 + 高频子树规避 —— 与本系统的机制级变异思路相近 |
 | Guo, T., Shen, H., Luo, J., Chen, B., Ding, H., Huang, J., Liu, L., Ma, Y., Zhang, M. (2026). **AlphaPROBE: Alpha Mining via Principled Retrieval and On-graph biased evolution.** [arXiv:2602.11917](https://arxiv.org/abs/2602.11917) | DAG 化因子池 + 贝叶斯检索 + 谱系感知生成 —— 直接对应本系统 `lineage.py` |
 | Jiang, P., Zhang, F., Xu, X., Chen, T., Yang, C. (2026). **AlphaPilot: Multi-Turn Tool-Using LLM Agents for Adaptive Alpha Mining with Reinforcement Learning.** [arXiv:2610.15488](https://arxiv.org/abs/2610.15488) | 多轮工具调用 + 保留因子池 —— 对应本系统"工具化半自动 + 池感知" |
 | Huang, J., Hong, Y., Chen, Y., Zhong, H., Xiao, L., Liu, X., Ye, Q., Xia, H., Xin, J. (2026). **AlphaRLM: Aligning Language Models for Literature-Grounded Symbolic Factor Discovery.** [arXiv:2610.14959](https://arxiv.org/abs/2610.14959) | 文献引导的因子构造 —— 对应 `literature.py` / `evidence.py` |
@@ -2903,7 +2727,7 @@ python -m pytest -q
 | Wang, S., Yuan, H., Zhou, L., Ni, L. M., Shum, H.-Y. (2023). **Alpha-GPT: Human-AI Interactive Alpha Mining for Quantitative Investment.** EMNLP 2025 Demo. [arXiv:2308.00016](https://arxiv.org/abs/2308.00016) | 人机交互式挖掘 —— 对应 `feedback.py` 人在回路 |
 | Kou, Z., Yu, H., Luo, J., Peng, J., Li, X., Liu, C., Dai, J., Chen, L., Han, S., Guo, Y. (2024). **Automate Strategy Finding with LLM in Quant Investment.** [arXiv:2409.06289](https://arxiv.org/abs/2409.06289) | 多 agent 因子评估 + 动态加权 |
 
-### 16.2 评估方法论
+### 15.2 评估方法论
 
 | 文献 | 与本系统的关系 |
 |---|---|
@@ -2912,14 +2736,14 @@ python -m pytest -q
 | Benjamini, Y., Hochberg, Y. (1995). **Controlling the False Discovery Rate: A Practical and Powerful Approach to Multiple Testing.** *JRSS Series B*, 57(1), 289–300. doi:10.1111/j.2517-6161.1995.tb02031.x | `statistics.py::benjamini_hochberg` |
 | López de Prado, M. (2018). **Advances in Financial Machine Learning.** Wiley. | PBO / CSCV / 试验次数记账的整体框架 |
 
-### 16.3 因子库与基准
+### 15.3 因子库与基准
 
 | 文献 | 与本系统的关系 |
 |---|---|
 | Kakushadze, Z. (2016). **101 Formulaic Alphas.** *Wilmott Magazine*, 2016(84), 72–80. [arXiv:1601.00991](https://arxiv.org/abs/1601.00991) | 公式化 alpha 的经典参考 |
-| 国泰君安证券 (2017). **基于短周期价量特征的多因子选股体系**（研报） | Alpha191 的原始出处；`factors/alpha191.py` 手工转写其中 50 条 |
+| 国泰君安证券 (2017). **基于短周期价量特征的多因子选股体系**（研报） | Alpha191 的原始出处，可作为因子冗余度的对照基准 |
 
-### 16.4 评测基准与偏差控制
+### 15.4 评测基准与偏差控制
 
 | 论文 | 与本系统的关系 |
 |---|---|
@@ -2927,26 +2751,14 @@ python -m pytest -q
 | Qian, H., Jiang, Z., Li, W., Xu, C., Lin, X., Peng, Y., Han, R., Zheng, Y., Yang, K., Na, Q., Fu, Y., Xiao, C. (2026). **Quant-Arena: Benchmarking LLM Agents for Quantitative Trading Research.** [arXiv:2610.30113](https://arxiv.org/abs/2610.30113) | 端到端量化研究基准；**排序能力不等于组合收益** —— 9 个前沿模型没有一个在 2024 年跑赢等权市场 |
 | Ding, H., Chen, B., Huang, J., Guo, T., Mao, Z., Shao, G., Zou, L., Liu, L., Zhang, M. (2025). **AlphaEval: A Comprehensive and Efficient Evaluation Framework for Formula Alpha Mining.** KDD 2026. [arXiv:2508.13174](https://arxiv.org/abs/2508.13174) | 五维评估（预测力 / 稳定性 / 鲁棒性 / 金融逻辑 / 多样性）—— 本系统"文献 + 稳健性 + 池边际"三闸门的同型思路 |
 
-### 16.5 因子择时与配置（Legacy 相关）
 
-| 论文 | 与本系统的关系 |
-|---|---|
-| Shu, Y., Mulvey, J. M. (2024). **Dynamic Factor Allocation Leveraging Regime-Switching Signals.** [arXiv:2410.14841](https://arxiv.org/abs/2410.14841) | 稀疏跳变模型 + Black-Litterman 的因子动态配置 |
-| Oliveira, D. C., Sandfelder, D., Fujita, A., Dong, X., Cucuringu, M. (2025). **Tactical Asset Allocation with Macroeconomic Regime Detection.** [arXiv:2503.11499](https://arxiv.org/abs/2503.11499) | FRED-MD 宏观 regime 识别 + 战术配置 —— 对应 `data/market_state.py` |
-| Chen, Y., Cao, Y., Keung, J., Gan, L., Kuang, K., Ma, Z., Wu, F., Zhu, J. (2025). **MM-ARC: Multimodal Adaptive Routing of Capital with Robustness-Audited Strategy Pools.** [arXiv:2509.05080](https://arxiv.org/abs/2509.05080) | 稳健性审计的策略池准入 —— 与本系统"池边际 + 成本压力"思路一致 |
-
-> **引用核实说明**：以上 arXiv 条目均已通过 arXiv API 核对编号与标题（核对时间 2026-12）。期刊/会议信息来自 arXiv 页面上的 comment / journal-ref 字段。
-
----
-
-## 17. 开源前清理清单
+## 16. 开源前清理清单
 
 | # | 项目 | 位置 | 状态 |
 |---|---|---|---|
 | 1 | ~~`plotly` 缺失~~ | `requirements.txt` | ✅ 已修：已加 `plotly>=5.18` |
 | 2 | **SEC User-Agent 占位符** | `alpha_agent/data/sec.py` | ✅ 已改为读环境变量 `SEC_CONTACT_EMAIL`，未设置时回落到 `contact@example.com`。**用 SEC 数据前请设置它**，否则可能被限流 |
 | 3 | **BRAIN 账号标识** | `artifacts/brain/browser_export*.json` 的 `"account"` 字段 | `artifacts/` 已在 `.gitignore:7` 中，**不会随仓库分发**。但请确认没有把 registry 副本提交出去 |
-| 4 | **固定的历史结束日期** | `cli.py` 多处、`configs/stage0.json:4`（`2026-08-18`） | 无害但已过时，建议改为相对日期或文档化 |
 | 5 | **缺少打包文件** | 项目根目录 | 没有 `pyproject.toml` / `setup.py`，CLI 只能通过 `python -m alpha_agent.cli` 调用。若要发布到 PyPI 需要补 |
 | 6 | ~~缺少 LICENSE~~ | 项目根目录 | ✅ 已添加 MIT `LICENSE` |
 | 7 | ~~无 CI 配置~~ | `.github/workflows/pytest.yml` | ✅ 已添加：Python 3.11/3.12/3.13 矩阵跑 pytest |
@@ -2956,7 +2768,7 @@ python -m pytest -q
 **已确认干净的部分**：
 
 - `alpha_agent/` 下**没有任何硬编码的绝对路径**。所有路径从 `PROJECT_ROOT = Path(__file__).resolve().parent.parent` 派生（`config.py:4`）。
-- **没有任何 API key / token**。全部从环境变量读取：`DEEPSEEK_API_KEY`、`OPENALEX_API_KEY`、`OPENALEX_MAILTO`、`SEC_CONTACT_EMAIL`、`FRED_*`。对全部 118 个待提交文件扫过 6 类密钥模式，零命中。
+- **没有任何 API key / token**。全部从环境变量读取：`DEEPSEEK_API_KEY`、`DEEPSEEK_BUDGET_RMB`、`OPENALEX_API_KEY`、`OPENALEX_MAILTO`、`SEC_CONTACT_EMAIL`。对全部待提交文件扫过 6 类密钥模式，零命中。
 - BRAIN 凭据从未进入代码、配置或聊天；系统只使用用户手动登录的浏览器会话。
 - 测试不依赖 `artifacts/`——全部用 `tmp_path` 夹具。干净克隆（无 `artifacts/`、无 `data/`）下 169 个用例全通过。
 
@@ -2966,11 +2778,11 @@ python -m pytest -q
 |---|---|---|
 | `artifacts/brain/field_catalog_raw.json` | 校验器对未知字段只警告不报错；`brain-scan` / `brain-mutate` 无字段可用 | 见 [步骤 0](#步骤-0--一次性准备字段目录)，在浏览器会话里导出 |
 | `artifacts/brain/registry.json` | `brain-autonomy` 只能从空注册表开始规划 | 正常——跑几轮就有了 |
-| 环境变量 | LLM 形状提议、文献检索、SEC/FRED 数据不可用 | 见 [7.2](#72-环境变量) |
+| 环境变量 | LLM 形状提议与文献检索不可用 | 见 [7.2](#72-环境变量) |
 
 ---
 
-## 18. 已知局限
+## 17. 已知局限
 
 1. **没有 BRAIN API 凭据** → 模拟与提交必须经浏览器会话半自动完成。自主层（[10.21](#1021-自主层让下一步做什么由系统决定)）把「下一步做什么」自动化了，但**执行与提交仍需人在浏览器里完成**，所以是「判断自动化」而非「全无人值守」。
 2. **13 个算子被权限锁定** → `regression_neut` / `vector_neut`（截面正交化）、`ts_returns`、`ts_skewness`、`ts_kurtosis`、`ts_decay_exp_window`、`clamp`、`truncate`、`keep`、`tanh`、`fraction`、`nan_mask`、`replace` 在当前账号下不可调用。**其中截面正交化是最关键的一项** —— 它是唯一能在不牺牲 Sharpe 的前提下压低自相关的工具，而自相关正是当前最大的瓶颈。拿到顾问身份后应优先解锁。详见 [10.6](#106-verifierpy--独立静态校验器)。
@@ -2980,23 +2792,21 @@ python -m pytest -q
 6. **提交本身也有风险** → `POST /submit` 返回 201 不代表成功。本项目实测过 201 之后 `dateSubmitted` 恒为 `null` 的情况（BRAIN 静默拒绝）。必须回查。
 7. **容量无法估计** → BRAIN PnL recordset 不含 ADV / 成交量，`stress.py` 显式标记 `capacity.estimable = False`。
 8. **DSR 的试验次数是近似的** → 用搜索账本的 `search_budget_id` 分组估算。如果账本漏记（手工模拟未登记），DSR 会偏乐观。
-9. **语义标签是关键词匹配** → `fields.py` 的标签粗糙，扫描器可能漏掉命名不规范的字段。
+9. **语义标签是关键词匹配** → `fields.py` 按词边界匹配 `id` / `description` / `subcategory`，并从 catalog 的 `category` 派生数据家族。命名和描述都不体现语义的字段会被打成 `other`。
 10. **文献检索依赖公开端点** → DuckDuckGo Lite / Bing RSS 无 SLA，结构变化会导致检索静默降级为 0 证据 → `decision = reject`。
 11. **主张图门槛未设为硬闸门** → 当前 `claim_gate_pass` 只作为看板指标与失败码（`CLAIM_UNRESOLVED`），不阻断流程。`akR5pNY9` 就是带着这个风险点被提交的。
 12. **DSR 未设为硬闸门** → `akR5pNY9` 的 DSR 0.742 低于常用的 0.95 参考线，但系统没有拦截。
-13. **样本外衰减普遍，且系统不拦** → 本工作区 593 个 alpha 中 `OOS_DECAY` 与 `OOS_WEAK` 合计过百。已提交的四个因子里，`d5YwX9J2` OOS Sharpe 1.22（最好），`783WYx3v` 0.69，`akR5pNY9` 0.52，`O0ROgJg7` **−0.14**。**OOS 表现目前只是展示指标，不构成提交闸门** —— 如果你更看重样本外，需要自己把关。
+13. **样本外衰减普遍，且系统不拦** → 本工作区 1062 个 alpha 中 `OOS_DECAY` 与 `OOS_WEAK` 合计数百。已提交的四个因子里，`d5YwX9J2` OOS Sharpe 1.22（最好），`783WYx3v` 0.69，`akR5pNY9` 0.52，`O0ROgJg7` **−0.14**。**OOS 表现目前只是展示指标，不构成提交闸门** —— 如果你更看重样本外，需要自己把关。
 14. **有效命中率极低** → 本工作区 1062 个 alpha 里通过全部 8 项检查的约 90 个，已提交 12 个（提交率约 1%）。这是因子挖掘的真实分布，不是实现缺陷，但意味着需要充足的模拟配额。
-15. **Legacy 管线存在引导缺口** → 见 14.7。
-16. **本地回测与 BRAIN 口径不同** → Legacy 的纯多头等权 NAV 与 BRAIN 的多空 alpha 权重累计 PnL 不可直接比较。
-17. **字段选择是统计先验，不是机制推理** → 自主层按「覆盖率 × 使用量 × 速度先验」给未测试字段打分。速度先验来自描述词匹配，只能捕捉命名规范的字段；字段名和描述都不体现快慢的字段，先验帮不上忙，需要人提出机制假设。
-18. **形状实验必须带对照** → 死字段在任何形状下都失败。没有对照作业时，形状失败会被误判成「LLM 提的形状不行」。自主层因此总是附一个同字段的规范形状对照作业。
-19. **可行性判定的常数是经验值** → `REPAIR_SHARPE_HEADROOM = 1.6` 与近失比例 0.85 都来自有限样本，不是理论界。样本分布变化时这两个常数可能需要重估。
-20. **自主层不保证找到全局最优** → 它按已知杠杆顺序搜索，杠杆集合之外的结构不会被发现。`--shapes` 把「提出新形状」交给 LLM，但 LLM 的提议同样受限于它见过的结构。
+15. **字段选择是统计先验，不是机制推理** → 自主层按「覆盖率 × 使用量 × 速度先验」给未测试字段打分。速度先验来自描述词匹配，只能捕捉命名规范的字段；字段名和描述都不体现快慢的字段，先验帮不上忙，需要人提出机制假设。
+16. **形状实验必须带对照** → 死字段在任何形状下都失败。没有对照作业时，形状失败会被误判成「LLM 提的形状不行」。自主层因此总是附一个同字段的规范形状对照作业。
+17. **可行性判定的常数是经验值** → `REPAIR_SHARPE_HEADROOM = 1.6` 与近失比例 0.85 都来自有限样本，不是理论界。样本分布变化时这两个常数可能需要重估。
+18. **自主层不保证找到全局最优** → 它按已知杠杆顺序搜索，杠杆集合之外的结构不会被发现。`--shapes` 把「提出新形状」交给 LLM，但 LLM 的提议同样受限于它见过的结构。
 
 
 ---
 
-## 19. 许可证
+## 18. 许可证
 
 本项目代码以 **MIT** 许可证发布，见根目录 `LICENSE`。
 

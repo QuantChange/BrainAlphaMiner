@@ -123,3 +123,18 @@ class DeepSeekClient:
             with self.log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         return content, usage_record
+
+
+def total_spent_rmb(log_path: Path) -> float:
+    """Sum the cost recorded in a DeepSeek usage log."""
+    if not log_path.exists():
+        return 0.0
+    total = 0.0
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            total += float(json.loads(line).get("cost_rmb", 0.0))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+    return total

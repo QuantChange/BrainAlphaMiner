@@ -1,6 +1,5 @@
 numpy>=1.26
 pandas>=2.2
-pyarrow>=15
 requests>=2.31
-plotly>=5.18          # brain/dashboard.py 与 dashboard.py 生成看板时需要
+plotly>=5.18          # brain/dashboard.py 生成看板时需要
 pytest>=8.0
