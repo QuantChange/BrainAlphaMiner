@@ -44,6 +44,7 @@ def run_autonomy(
     ledger_path: Path | None = None,
     propose_shapes: int = 0,
     client: Any = None,
+    use_ucb: bool = True,
 ) -> dict[str, Any]:
     """Run one planning cycle and persist both the plan and the ledger.
 
@@ -77,6 +78,7 @@ def run_autonomy(
         max_probes=max_probes,
         min_coverage=min_coverage,
         speed_boost=speed_boost,
+        use_ucb=use_ucb,
     )
 
     plan_path = output or AUTONOMY_PLAN_PATH

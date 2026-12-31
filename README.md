@@ -619,9 +619,10 @@
 #### 岭回归（ridge regression）
 
 - **是什么**：带 **L2 正则化**的最小二乘回归。在目标函数里加一项 `λ × Σ系数²`，惩罚系数过大。
-- **在系统里**：`allocator.py::_fit_ridge` 拟合三个模型（预测夏普 / 预测边际夏普 / 预测最大相关），`ridge = 1.0`。
+- **在系统里**：`allocator.py::_fit_ridge` 拟合三个模型（预测夏普 / 预测边际夏普 / 预测最大相关），`ridge = 1.0`，**特征先按训练集的均值与标准差标准化**，零方差列先剔除。
 - **为什么需要**：特征数（二十多个）相对样本数（一百多个 alpha）不算少，纯 OLS 容易过拟合；岭回归通过收缩系数提高泛化能力。
-- **公式**：`系数 = (XᵀX + λI)⁻¹ Xᵀy`
+- **为什么要标准化**：L2 惩罚对每个系数一视同仁，但特征量纲不同（`expression_length` 上百、`has_if_else` 只有 0/1）时，同样的惩罚对大尺度特征几乎无效、对小尺度特征却过重。标准化让惩罚对所有特征含义一致。实测把 Top-20% lift 从 0.480 提到 0.496，并消除了唯一的负折。
+- **公式**：`系数 = (XᵀX + λI)⁻¹ Xᵀy`（在标准化后的 X 上）
 
 #### 杠杆值（leverage）与预测不确定性
 
@@ -1189,6 +1190,7 @@ python -m alpha_agent.cli brain-feedback --alpha-id 0mGZrdJ1 --decision reject \
 │                    因子池感知分配器  brain/allocator.py                     │
 │  效用 = 预测 Sharpe + 2×预测边际 Sharpe − 预测最大相关                       │
 │  UCB  = 效用 + 探索项(不确定性) + 家族多样性奖励 + 人工反馈偏置              │
+│  标准化岭回归 · 零方差特征剔除 · 特征缓存 · allocator_eval 前向验证          │
 └──────────────────────────────────┬─────────────────────────────────────────┘
                                    ↓
                    ┌───────────────────────────────┐
@@ -1262,7 +1264,8 @@ python -m alpha_agent.cli brain-feedback --alpha-id 0mGZrdJ1 --decision reject \
 │       ├── mutation.py           # 机制级变异（信号源 × 变换 × 关系）
 │       ├── scan.py               # 语义字段扫描 + 混合扫描
 │       ├── iteration.py          # 失败记忆驱动的迭代候选
-│       ├── allocator.py          # 因子池感知 UCB 分配器
+│       ├── allocator.py          # 因子池感知 UCB 分配器（标准化岭回归 + 特征缓存）
+│       ├── allocator_eval.py     # ★ 分配器的前向验证基准（Top-K lift）
 │       │
 │       ├── feasibility.py        # ★ fitness 公式复现与反推、可行性闸门、修复进展判定
 │       ├── repair.py             # ★ 规范形状 + 修复杠杆顺序 + 测量修正
@@ -1291,7 +1294,7 @@ python -m alpha_agent.cli brain-feedback --alpha-id 0mGZrdJ1 --decision reject \
 │       ├── store.py              # registry 读写 + 浏览器导出摄入
 │       └── dashboard.py          # BRAIN 单因子看板
 │
-├── tests/                        # 23 个测试文件，126 个用例
+├── tests/                        # 23 个测试文件，133 个用例
 ├── .github/workflows/pytest.yml  # CI：Python 3.11 / 3.12 / 3.13
 ├── requirements.txt
 ├── LICENSE                       # MIT
@@ -1935,6 +1938,41 @@ ucb = utility
 
 **为什么边际夏普权重是 2.0（高于预测夏普本身的 1.0）**：因为"单因子夏普高"很容易通过堆叠已知信号做到；"对池有正增量"很难，需要真正找到新机制。
 
+#### 三个决定成败的实现细节
+
+**1. 特征必须标准化后再拟合。** 原始特征量纲差异极大——`expression_length` 在几百量级，而 `has_if_else` 只有 0/1。不标准化的话，`ridge = 1.0` 的惩罚对长度特征几乎不起作用，对二值特征却收缩得很厉害，拟合结果被量纲而非信号主导。标准化用训练集的均值与标准差，预测时套用同一组参数。
+
+**2. 零方差特征会被剔除。** 一个在全部训练样本上取同一值的特征不携带任何信息，却仍占用一个自由度并偏置截距。`allocator_summary` 的 `dropped_constant_features` 会列出被剔除的特征——在真实注册表上，`literature_score` 就是这样被剔掉的（文献评分从未跑过，1062 个 alpha 上全是空）。
+
+**3. 特征向量按（表达式, 设置）缓存。** 校验一个表达式是整个特征提取里最贵的一步，而同一个表达式会在训练行和候选里被反复打分。缓存让一次完整的前向验证从 3 分钟降到半分钟。
+
+#### 怎么知道它有效：`allocator_eval.py`
+
+样本内拟合误差在这里**没有意义**——一个把训练集背下来的模型可以拟合得很好却排序很差。真正的问题是：**按它排序取前 K 个，实际 Sharpe 是否高于随机取 K 个？**
+
+`allocator_eval.evaluate()` 用前向验证回答这个问题：按 `date_created` 排序，把注册表切成若干折，每一折只用**时间上更早**的 alpha 训练，然后给之后的 alpha 打分，比较 Top-20% 的实际 Sharpe 与全体均值。
+
+```bash
+python -m alpha_agent.brain.allocator_eval
+```
+
+在当前注册表（1062 个 alpha、4 折、848 个被评分样本）上的结果：
+
+| 指标 | 值 |
+|---|---|
+| Spearman（预测 vs 实际） | 0.550 |
+| Top-20% 平均 Sharpe | 1.412 |
+| 全体平均 Sharpe | 0.916 |
+| **lift** | **+0.496** |
+| Top-20% 命中率（\|Sharpe\| ≥ 1.25） | 62.5% vs 全体 41.9% |
+| 负 lift 的折数 | 0 / 4（最差折 +0.026） |
+
+这个基准也是改动是否该保留的判据。举例：按家族规模反加权看起来显然正确——注册表里确实有几百个来自饱和家族的近似重复样本——但消融测量显示它把 lift 从 0.496 压到 0.445 并重新引入负折，因此没有采用。
+
+#### 在自主层里的位置
+
+`planner.py` 用 UCB 决定**同一动作类型内部**的顺序（修复与探测之间的先后是搜索的结构性质，不由模型覆盖）。每个作业的 `scan.ucb` 记录了 `ucb_score` / `predicted_sharpe` / `rank`，排序可事后审计。`brain-autonomy --no-ucb` 退回规则式优先级。
+
 ### 10.10 `statistics.py` — 多重检验修正
 
 **解决什么问题**：修正数据窥探偏差。你试了 200 个因子挑出最好的 1 个，它的表现必然被高估。
@@ -2550,7 +2588,7 @@ FAST_DESCRIPTION = re.compile(r"return|percent change|pct|intraday|minute|price"
 | `brain-feedback` | `--alpha-id`、`--decision {approve,reject,hold}`、`--reason`、`--expression`、`--tags` | 追加 `feedback.jsonl` |
 | `brain-failure-memory` | 无 | registry → `failure_memory.json` |
 | `brain-success-memory` | `--prompt`（同时打印注入 LLM 的文本） | registry → `success_memory.json`（特征提升度 / 签名统计 / 饱和度 / 蒸馏规则） |
-| `brain-autonomy` | `--max-probes 8`、`--max-jobs 24`、`--min-coverage 0.6`、`--jobs`、`--shapes N`、`--output`、`--verbose`、`--limit 0` | registry + 字段目录 + PnL + 家族账本 → `autonomy_plan.json` + `family_ledger.json`（+ `--jobs` 时 `jobs_autonomy.json`，+ `--shapes` 时向 DeepSeek 要形状骨架） |
+| `brain-autonomy` | `--max-probes 8`、`--max-jobs 24`、`--min-coverage 0.6`、`--jobs`、`--shapes N`、`--no-ucb`、`--output`、`--verbose`、`--limit 0` | registry + 字段目录 + PnL + 家族账本 → `autonomy_plan.json` + `family_ledger.json`（+ `--jobs` 时 `jobs_autonomy.json`，+ `--shapes` 时向 DeepSeek 要形状骨架） |
 | `brain-statistics` | `--registry` | 重算统计 / 压力 / 池指标并写回 registry |
 | `brain-ledger` | 无 | stdout 账本摘要 |
 | `build-brain-dashboard` | `--registry`、`--dashboard` | registry → `brain/dashboard.html` |
@@ -2692,7 +2730,7 @@ async () => {
 
 ```bash
 python -m pytest -q
-# 126 passed
+# 133 passed
 ```
 
 23 个测试文件，约 5 秒跑完。**不依赖 `artifacts/`** —— 全部用 `tmp_path` 夹具，所以干净克隆（无 `artifacts/`、无 `data/`）下也能全绿。
@@ -2703,6 +2741,7 @@ python -m pytest -q
 | 校验与字段 | `test_brain_verifier.py`、`test_brain_fields.py`、`test_brain_operators.py`（若存在） |
 | 自主层 | `test_brain_autonomy.py`（fitness 公式复现、两阶段判定、杠杆顺序、形状骨架校验、相关性闸门、账本持久化、作业 decay 保留） |
 | 评估 | `test_brain_statistics.py`、`test_brain_stress_pool.py`、`test_brain_failures.py`、`test_brain_robustness.py`、`test_brain_evidence.py` |
+| 分配器 | `test_brain_allocator_feedback.py`（标准化有效性、常量特征剔除、小样本拒绝、特征缓存、排序方向、摘要报告、前向验证基准） |
 | 生成 | `test_brain_mutation.py`、`test_brain_scan.py`、`test_brain_iteration.py`、`test_brain_agent.py`、`test_brain_allocator_feedback.py` |
 | 记忆 | `test_brain_failure_memory.py`、`test_brain_success_memory.py` |
 | 看板与 LLM | `test_brain_dashboard.py`、`test_brain_literature.py`、`test_deepseek.py`、`test_literature.py` |

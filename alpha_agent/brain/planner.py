@@ -488,6 +488,8 @@ def plan(
     min_coverage: float = 0.6,
     exclude_categories: set[str] | None = None,
     speed_boost: float = 1.0,
+    use_ucb: bool = True,
+    settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The full next-step plan: closures, promotions, repairs, then fresh probes.
 
@@ -495,6 +497,9 @@ def plan(
     field the pool already covers is never also proposed for repair or probe.
     Repairs rank above probes because a field already measured is cheaper to
     finish than a new field is to open.
+
+    ``use_ucb`` re-orders the simulatable actions within each kind by the
+    allocator's score. Turn it off to fall back to the rule-based priority.
     """
     working = FamilyLedger({key: value for key, value in ledger.fields.items()})
     actions: list[Action] = []
@@ -581,7 +586,6 @@ def plan(
     )
 
     order = {PROMOTE: 0, REPAIR: 1, MEASURE: 2, PROBE: 3, KILL: 4}
-    actions.sort(key=lambda action: (order.get(action.kind, 9), -action.priority))
 
     unique: list[Action] = []
     seen_keys: set[tuple[str, str, str]] = set()
@@ -592,8 +596,15 @@ def plan(
         seen_keys.add(key)
         unique.append(action)
 
+    ucb_report: dict[str, Any] = {"used": False}
+    if use_ucb:
+        ucb_report = _apply_ucb(unique, registry, settings)
+
+    unique.sort(key=lambda action: (order.get(action.kind, 9), -action.priority))
+
     return {
         "speed_boost": round(speed_boost, 3),
+        "ucb": ucb_report,
         "n_actions": len(unique),
         "by_kind": {
             kind: sum(1 for action in unique if action.kind == kind)
@@ -605,6 +616,60 @@ def plan(
             "mutual_correlation": MUTUAL_CORRELATION_LIMIT,
         },
     }
+
+
+def _apply_ucb(
+    actions: list[Action],
+    registry: dict[str, Any],
+    settings: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Re-prioritise simulatable actions with the allocator's UCB score.
+
+    The action-kind ordering is left alone: repairs before probes is a
+    structural property of the search, not a preference the model should
+    override. UCB only decides the order *within* a kind, which is where a
+    learned preference is both safe and useful.
+    """
+    from alpha_agent.brain.allocator import rank_candidates
+
+    simulatable = [action for action in actions if action.candidate is not None]
+    if len(simulatable) < 2:
+        return {"used": False, "reason": "fewer than two simulatable actions"}
+
+    payloads = [
+        {
+            "id": action.field_id,
+            "family": action.field_id,
+            "expression": action.candidate.expression,
+            "settings": action.candidate.settings(settings),
+            "parent_ids": [],
+        }
+        for action in simulatable
+    ]
+    try:
+        ranked = rank_candidates(payloads, registry, settings=settings or {})
+    except Exception as error:  # noqa: BLE001 - the rule-based order still stands
+        return {"used": False, "reason": f"{type(error).__name__}: {error}"}
+
+    by_expression = {
+        str(item.get("expression")): item.get("allocator") or {} for item in ranked
+    }
+    scored = 0
+    for action in simulatable:
+        allocator = by_expression.get(action.candidate.expression)
+        if not allocator:
+            continue
+        action.priority = float(allocator.get("ucb_score", action.priority))
+        action.evidence["ucb"] = {
+            "ucb_score": round(float(allocator.get("ucb_score", 0.0)), 4),
+            "predicted_sharpe": round(float(allocator.get("predicted_sharpe", 0.0)), 4),
+            "predicted_marginal_sharpe": round(float(allocator.get("predicted_marginal_sharpe", 0.0)), 4),
+            "predicted_max_abs_corr": round(float(allocator.get("predicted_max_abs_corr", 0.0)), 4),
+            "uncertainty": round(float(allocator.get("uncertainty", 0.0)), 4),
+            "rank": allocator.get("rank"),
+        }
+        scored += 1
+    return {"used": True, "n_scored": scored, "n_candidates": len(simulatable)}
 
 
 def _promotion(
@@ -698,6 +763,9 @@ def actions_to_jobs(
                     "lever": action.get("lever") or "",
                     "from_alpha": action.get("alpha_id") or "",
                     "reason": action.get("reason") or "",
+                    # Keep the allocator's reasoning with the job, so the order
+                    # the batch ran in can be audited after the fact.
+                    "ucb": (action.get("evidence") or {}).get("ucb"),
                 },
             }
         )

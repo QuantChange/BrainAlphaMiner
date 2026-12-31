@@ -263,10 +263,12 @@ def _brain_autonomy(args: argparse.Namespace) -> None:
         emit_jobs=args.jobs,
         propose_shapes=args.shapes,
         client=client,
+        use_ucb=not args.no_ucb,
     )
     summary = {
         "ledger": result["ledger"],
         "speed_prior": result.get("speed_prior"),
+        "ucb": result["plan"].get("ucb"),
         "n_actions": result["plan"]["n_actions"],
         "by_kind": result["plan"]["by_kind"],
     }
@@ -497,6 +499,11 @@ def build_parser() -> argparse.ArgumentParser:
     brain_autonomy.add_argument("--max-jobs", type=int, default=24)
     brain_autonomy.add_argument("--min-coverage", type=float, default=0.6)
     brain_autonomy.add_argument("--jobs", action="store_true", help="Also write a simulation job file")
+    brain_autonomy.add_argument(
+        "--no-ucb",
+        action="store_true",
+        help="Fall back to the rule-based priority instead of the allocator's UCB ordering",
+    )
     brain_autonomy.add_argument(
         "--shapes",
         type=int,
