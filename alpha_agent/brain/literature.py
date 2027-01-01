@@ -291,7 +291,7 @@ Return: {{"academic": ["...", "..."], "industry": ["...", "..."]}}
             },
         ]
         try:
-            content, _ = self.client.chat(messages, temperature=0.0, max_tokens=600, json_mode=True, thinking=False)
+            content, _ = self.client.chat(messages, temperature=0.0, json_mode=True, thinking=False)
             payload = json.loads(content)
             academic = [str(item) for item in payload.get("academic", []) if str(item).strip()][:2]
             industry = [str(item) for item in payload.get("industry", []) if str(item).strip()][:2]
@@ -355,7 +355,7 @@ Return:
 """,
             },
         ]
-        content, _ = self.client.chat(messages, temperature=0.0, max_tokens=1500, json_mode=True, thinking=False)
+        content, _ = self.client.chat(messages, temperature=0.0, json_mode=True, thinking=False)
         payload = json.loads(content)
         raw_score = max(0.0, min(1.0, float(payload.get("economic_score", 0.0))))
         credible_types = {"academic", "public_research", "broker_research", "industry_research"}

@@ -14,6 +14,17 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+# The model's own ceiling, from GET /models. Anything smaller is a limit we
+# chose, and a reasoning call that reaches it truncates its JSON mid-string.
+MODEL_MAX_OUTPUT_TOKENS = 393216
+# The pre-call budget check cannot assume the ceiling will be spent: at the
+# ceiling one call would look like 3.4 RMB and freeze the loop after a handful
+# of calls. It prices a realistic completion instead, and the post-call hard
+# stop remains the real protection.
+EXPECTED_OUTPUT_TOKENS = 16384
+REQUEST_TIMEOUT_SECONDS = 1800
+
+
 @dataclass(frozen=True)
 class DeepSeekUsage:
     input_tokens: int
@@ -56,22 +67,25 @@ class DeepSeekClient:
     def estimate_tokens(text: str) -> int:
         return max(1, len(text) // 4)
 
-    def _estimated_call_rmb(self, messages: list[dict[str, str]], max_tokens: int) -> float:
+    def _estimated_call_rmb(
+        self, messages: list[dict[str, str]], expected_output_tokens: int
+    ) -> float:
         input_tokens = sum(self.estimate_tokens(message.get("content", "")) for message in messages)
         cost_usd = input_tokens * self.input_usd_per_million / 1_000_000
-        cost_usd += max_tokens * self.output_usd_per_million / 1_000_000
+        cost_usd += expected_output_tokens * self.output_usd_per_million / 1_000_000
         return cost_usd * self.rmb_per_usd
 
     def chat(
         self,
         messages: list[dict[str, str]],
         temperature: float = 0.7,
-        max_tokens: int = 2000,
+        max_tokens: int | None = None,
         json_mode: bool = True,
         thinking: bool = False,
         reasoning_effort: str | None = None,
+        expected_output_tokens: int = EXPECTED_OUTPUT_TOKENS,
     ) -> tuple[str, DeepSeekUsage]:
-        estimated = self._estimated_call_rmb(messages, max_tokens)
+        estimated = self._estimated_call_rmb(messages, expected_output_tokens)
         if self.spent_rmb + estimated > self.hard_stop_rmb:
             raise BudgetExceeded(
                 f"Estimated call cost {estimated:.4f} RMB would exceed hard stop "
@@ -82,7 +96,7 @@ class DeepSeekClient:
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
+            "max_tokens": max_tokens or MODEL_MAX_OUTPUT_TOKENS,
             "thinking": {"type": "enabled" if thinking else "disabled"},
         }
         if thinking and reasoning_effort:
@@ -94,7 +108,7 @@ class DeepSeekClient:
             f"{self.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             json=payload,
-            timeout=120,
+            timeout=REQUEST_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         payload_out = response.json()

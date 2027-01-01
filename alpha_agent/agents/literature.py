@@ -109,7 +109,7 @@ Return: {{"hypothesis": "...", "rationale": "..."}}
 """,
             },
         ]
-        content, _ = self.client.chat(messages, temperature=0.0, max_tokens=600, json_mode=True, thinking=False)
+        content, _ = self.client.chat(messages, temperature=0.0, json_mode=True, thinking=False)
         payload = json.loads(content)
         return {
             "hypothesis": str(payload.get("hypothesis", "")),
@@ -136,7 +136,7 @@ Return: {{"queries": ["query 1", "query 2", "query 3"]}}
 """,
             },
         ]
-        content, _ = self.client.chat(messages, temperature=0.0, max_tokens=500, json_mode=True, thinking=False)
+        content, _ = self.client.chat(messages, temperature=0.0, json_mode=True, thinking=False)
         payload = json.loads(content)
         queries = [str(query) for query in payload.get("queries", []) if str(query).strip()]
         return queries[:3]
@@ -187,7 +187,7 @@ Return:
 """,
             },
         ]
-        content, _ = self.client.chat(messages, temperature=0.0, max_tokens=1500, json_mode=True, thinking=False)
+        content, _ = self.client.chat(messages, temperature=0.0, json_mode=True, thinking=False)
         payload = json.loads(content)
         score = max(0.0, min(1.0, float(payload.get("economic_score", 0.0))))
         supporting = [index for index in payload.get("supporting_papers", []) if isinstance(index, int)]

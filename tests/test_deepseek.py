@@ -42,3 +42,24 @@ def test_deepseek_hard_stop() -> None:
     client = DeepSeekClient(api_key="test", session=FakeSession(), hard_stop_rmb=0.0001)
     with pytest.raises(BudgetExceeded):
         client.chat([{"role": "user", "content": "hello"}], max_tokens=500)
+
+
+def test_chat_without_a_ceiling_sends_the_model_maximum() -> None:
+    from alpha_agent.agents.deepseek import MODEL_MAX_OUTPUT_TOKENS
+
+    session = FakeSession()
+    client = DeepSeekClient(api_key="test", session=session)
+    client.chat([{"role": "user", "content": "hello"}])
+    assert session.payload["max_tokens"] == MODEL_MAX_OUTPUT_TOKENS
+
+
+def test_reasoning_effort_is_forwarded() -> None:
+    session = FakeSession()
+    client = DeepSeekClient(api_key="test", session=session)
+    client.chat(
+        [{"role": "user", "content": "hello"}],
+        thinking=True,
+        reasoning_effort="max",
+    )
+    assert session.payload["thinking"] == {"type": "enabled"}
+    assert session.payload["reasoning_effort"] == "max"

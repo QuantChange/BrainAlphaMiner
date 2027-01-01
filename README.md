@@ -1378,7 +1378,7 @@ setx DEEPSEEK_API_KEY "sk-..."
 - **模型**：`deepseek-flash`（`agents/deepseek.py:30`）
 - **Base URL**：`https://api.deepseek.com`（`agents/deepseek.py:31`）
 - **计费常量**：输入 $0.30 / 百万 token，输出 $1.20 / 百万 token，汇率 7.2 RMB/USD
-- **预算**：软预算 20 RMB，**硬停 18 RMB**。每次调用前先估算成本，超限直接抛 `BudgetExceeded`，**不会真的发出请求**。
+- **预算**：软预算 20 RMB，**硬停 18 RMB**。每次调用前先按提示词长度加一个现实预期的输出量估算成本，超限直接抛 `BudgetExceeded`，**不会真的发出请求**；调用后再按实际用量检查硬停。估算不使用 token 上限——在无上限的情况下那会把每次调用都算成最坏情况，几轮之后就卡死循环。
 - **用量日志**：`artifacts/agent_runs/deepseek_usage.jsonl`（每次调用追加一条）
 
 ### 7.4 快速验证
@@ -1779,7 +1779,7 @@ SEMANTIC_TERMS = {
 - 显式列了要避免的克隆：`bookvalue_ps/close + return_equity + 短期流动性反转`、`正向天数广度 + CLV/成交量反转`、`ts_rank(operating_income / cap, 125)`。
 - user prompt 注入：精选字段表 + 语义字段目录（`field_prompt(limit=120)`）+ 允许算子 + 反馈文本（活跃池 + 失败记忆）。
 - 生成后过滤掉含本地 DSL 算子的候选；必需字段 `family` / `expression` / `hypothesis` / `rationale`。
-- `temperature=0.7`，`max_tokens=3000`，JSON mode。
+- `temperature=0.7`，JSON mode，不设 token 上限。
 
 #### ② `mutation.py` — 机制级变异（确定性）
 
@@ -2577,17 +2577,29 @@ FAST_DESCRIPTION = re.compile(r"return|percent change|pct|intraday|minute|price"
 | 参数 | 值 | 理由 |
 |---|---|---|
 | `thinking` | `enabled` | 形状提议要求解释「为什么权重不会集中」和「为什么能在大盘存活」，这是结构推理 |
-| `reasoning_effort` | `high` | 思考强度拉满 |
+| `reasoning_effort` | `max` | 接口元数据列出的档位是 `low` / `high` / `max` |
 | `temperature` | `0.5` | 0.8 时同一提示词的接受数在 2 到 6 之间波动，结果难以复现 |
-| `max_tokens` | `16000` | **推理 token 计入 `max_tokens`**。实测一次调用推理占 5576 token、答案只占 740——上限 8000 时推理一长，JSON 就会在字符串中间被截断 |
+| `max_tokens` | 不设上限 | **推理 token 计入 `max_tokens`**，所以任何我们设的上限同时也是「模型最多能想多久」的上限，撞上就会把 JSON 从字符串中间截断。客户端改为发送模型自身上限 |
 
-单次调用约 0.06–0.11 元（开思考前是 0.015 元）。已对线上 API 验证：`thinking` 会返回 `reasoning_content` 字段并在 usage 里报告 `reasoning_tokens`，`reasoning_effort` 被接受。
+模型上限由 `GET /models` 给出：`deepseek-flash`（DeepSeek-V4.1-Flash）上下文 1,048,576 token，最大输出 393,216 token。系统里所有 LLM 调用都不再设 token 上限。
+
+#### 提示词里给模型什么
+
+三块内容全部从注册表现算，提示词里没有手写的统计数字：
+
+| 内容 | 来源 | 说明 |
+|---|---|---|
+| 失败分布、已提交数量、算子规模分布 | `prompt_facts()` | 写死的统计会随注册表增长变成错误信息，所以每次调用重算 |
+| 全部已模拟历史 | `render_history()` | 每条 alpha 一行：表达式 + Sharpe / fitness / 换手 + 通过或失败项，按时间排序。上下文装得下，因此不做摘要也不截断 |
+| 模型自己提案的战绩 | `shape_track_record()` | 骨架 → 实测结果。注册表不记录骨架与 alpha 的对应关系，作业文件每轮又被覆盖，所以提案单独持久化在 `shape_history.json`，再按表达式关联结果 |
+
+单次形状提议调用约 0.5 元（输入约 15 万 token，输出约 1.8 万 token）。
 
 #### 复杂度上限是放宽的
 
 提示词允许最多 **6 个时序算子 + 4 个额外字段**，并要求同一批里简单和复杂的骨架都要有。
 
-依据是实测数据，而不是直觉。在 1319 个 alpha 里，**8 算子以上从未被试过**，6–8 算子之间总共只有 12 个。而单语句 alpha 的表现并不惩罚复杂度：
+依据是实测数据，而不是直觉。注册表里算子规模的分布集中在 6 个算子（416 个 alpha，最拥挤的一档），7 个算子只有 15 个，8 个以上从未被试过。而单语句 alpha 的表现并不惩罚复杂度：
 
 | 算子数 | n | 独立率 | OOS 中位 |
 |---|---|---|---|

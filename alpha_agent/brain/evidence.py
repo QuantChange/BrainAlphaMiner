@@ -95,7 +95,7 @@ Return 2 to 5 claims. Each claim must include two search queries: one academic a
             },
         ]
         try:
-            content, _ = self.client.chat(messages, temperature=0.0, max_tokens=1200, json_mode=True, thinking=False)
+            content, _ = self.client.chat(messages, temperature=0.0, json_mode=True, thinking=False)
             payload = _json_or_fallback(content, {})
             claims = payload.get("claims", [])
         except Exception:  # noqa: BLE001 - deterministic fallback keeps the pipeline usable
@@ -216,7 +216,7 @@ Return:
             },
         ]
         try:
-            content, _ = self.client.chat(messages, temperature=0.0, max_tokens=1800, json_mode=True, thinking=False)
+            content, _ = self.client.chat(messages, temperature=0.0, json_mode=True, thinking=False)
             payload = _json_or_fallback(content, {})
             scored = payload.get("claims", [])
         except Exception:  # noqa: BLE001

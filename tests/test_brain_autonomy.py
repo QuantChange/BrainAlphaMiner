@@ -670,10 +670,23 @@ def test_shape_prompt_states_the_real_objective():
     # The old prompt rewarded novelty ("why_new") and never said what success
     # means, so the model optimised for being different rather than for passing
     # the checks that actually gate submission.
-    from alpha_agent.brain.shapes import SHAPE_SYSTEM_PROMPT, SHAPE_USER_PROMPT
+    from alpha_agent.brain.shapes import SHAPE_USER_PROMPT, build_system_prompt, prompt_facts
 
-    assert "LOW_SUB_UNIVERSE_SHARPE" in SHAPE_SYSTEM_PROMPT
-    assert "CONCENTRATED_WEIGHT" in SHAPE_SYSTEM_PROMPT
+    registry = {
+        "alphas": [
+            {
+                "id": "a1",
+                "expression": "rank(close)",
+                "checks": [
+                    {"name": "LOW_SUB_UNIVERSE_SHARPE", "result": "FAIL"},
+                    {"name": "CONCENTRATED_WEIGHT", "result": "FAIL"},
+                ],
+            }
+        ]
+    }
+    system_prompt = build_system_prompt(prompt_facts(registry, _catalog()))
+    assert "LOW_SUB_UNIVERSE_SHARPE" in system_prompt
+    assert "CONCENTRATED_WEIGHT" in system_prompt
     assert "how_it_spreads" in SHAPE_USER_PROMPT
     assert "large_cap_behaviour" in SHAPE_USER_PROMPT
     # Novelty for its own sake is explicitly discouraged.
@@ -916,3 +929,210 @@ def test_closing_a_field_leaves_it_open_for_a_new_shape():
         {"alphas": list(by_id.values())}, ledger, series, shipped, catalog=_shape_catalog("f")
     )
     assert [row["field_id"] for row in rows] == ["f"]
+
+
+class _RecordingClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.messages = []
+        self.kwargs = {}
+
+    def chat(self, messages, **kwargs):
+        self.messages = messages
+        self.kwargs = kwargs
+        return json.dumps(self.payload), _FakeUsage()
+
+
+def test_record_shape_jobs_persists_only_shape_kinds(tmp_path):
+    from alpha_agent.brain.shapes import load_shape_history, record_shape_jobs
+
+    path = tmp_path / "shape_history.json"
+    jobs = [
+        {
+            "kind": "shape",
+            "expression": "rank(close)",
+            "family": "close",
+            "scan": {"skeleton": "rank({signal})", "signature": "s1", "complexity": "simple"},
+        },
+        {"kind": "probe", "expression": "rank(volume)", "family": "volume", "scan": {}},
+    ]
+    assert record_shape_jobs(jobs, path=path) == 1
+    assert record_shape_jobs(jobs, path=path) == 0
+    history = load_shape_history(path)
+    assert len(history) == 1
+    assert history[0]["skeleton"] == "rank({signal})"
+    assert history[0]["field"] == "close"
+
+
+def test_shape_track_record_joins_proposals_to_outcomes():
+    from alpha_agent.brain.shapes import shape_track_record
+
+    registry = {
+        "alphas": [
+            {
+                "id": "a1",
+                "expression": "rank(close)",
+                "metrics": {"sharpe": 1.4, "fitness": 1.1},
+                "checks": [{"name": "LOW_SHARPE", "result": "PASS"}],
+                "checks_pass_all": True,
+            },
+            {
+                "id": "a2",
+                "expression": "rank(volume)",
+                "metrics": {"sharpe": 0.2},
+                "checks": [{"name": "LOW_SHARPE", "result": "FAIL"}],
+                "checks_pass_all": False,
+            },
+        ]
+    }
+    history = [
+        {"expression": "rank(volume)", "skeleton": "rank({signal})", "field": "volume"},
+        {"expression": "rank(close)", "skeleton": "rank({signal})", "field": "close"},
+        {"expression": "rank(missing)", "skeleton": "rank({signal})", "field": "missing"},
+    ]
+    rows = shape_track_record(registry, history)
+    assert [row["field"] for row in rows] == ["close", "volume"]
+    assert rows[0]["passed"] is True
+    assert rows[1]["failures"] == ["LOW_SHARPE"]
+
+
+def test_prompt_facts_are_computed_from_the_registry():
+    from alpha_agent.brain.shapes import build_system_prompt, prompt_facts
+
+    registry = {
+        "alphas": [
+            {
+                "id": "a1",
+                "expression": "rank(ts_rank(close, 20))",
+                "status": "ACTIVE",
+                "checks": [{"name": "LOW_FITNESS", "result": "FAIL"}],
+                "checks_pass_all": False,
+            },
+            {
+                "id": "a2",
+                "expression": "rank(volume)",
+                "checks": [{"name": "LOW_SHARPE", "result": "FAIL"}],
+                "checks_pass_all": False,
+            },
+        ]
+    }
+    facts = prompt_facts(registry, _catalog())
+    assert facts["N_ALPHAS"] == "2"
+    assert facts["N_SUBMITTED"] == "1"
+    assert facts["TS_RANK_SHARE"] == "100%"
+    assert "LOW_FITNESS" in facts["FAILURE_BULLETS"]
+    prompt = build_system_prompt(facts)
+    assert "<<" not in prompt
+    assert "Across 2 simulated alphas" in prompt
+
+
+def test_propose_shapes_shows_the_model_its_own_track_record():
+    from alpha_agent.brain.shapes import propose_shapes
+
+    client = _RecordingClient({"shapes": [{"skeleton": "rank(ts_corr({signal}, close, 40))"}]})
+    propose_shapes(
+        client,
+        n_shapes=1,
+        catalog=_catalog(),
+        registry={},
+        track_record=[
+            {
+                "skeleton": "rank({signal})",
+                "field": "close",
+                "control": False,
+                "sharpe": 0.12,
+                "fitness": 0.01,
+                "failures": ["LOW_SHARPE"],
+                "passed": False,
+            }
+        ],
+    )
+    user_prompt = client.messages[-1]["content"]
+    assert "rank({signal}) on close" in user_prompt
+    assert "LOW_SHARPE" in user_prompt
+
+
+def test_render_history_lists_every_alpha_oldest_first():
+    from alpha_agent.brain.shapes import render_history
+
+    registry = {
+        "alphas": [
+            {
+                "id": "later",
+                "date_created": "2026-12-10T00:00:00",
+                "expression": "rank(volume)",
+                "metrics": {"sharpe": 0.5, "fitness": 0.2, "turnover": 0.3},
+                "checks": [{"name": "LOW_SHARPE", "result": "FAIL"}],
+                "checks_pass_all": False,
+            },
+            {
+                "id": "earlier",
+                "date_created": "2026-12-01T00:00:00",
+                "expression": "rank(close)",
+                "metrics": {"sharpe": 1.6, "fitness": 1.1, "turnover": 0.2},
+                "checks": [{"name": "LOW_SHARPE", "result": "PASS"}],
+                "checks_pass_all": True,
+            },
+            {"id": "blank", "expression": "   "},
+        ]
+    }
+    lines = render_history(registry).splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("earlier |")
+    assert lines[1].startswith("later |")
+    assert "PASS" in lines[0]
+    assert "FAIL LOW_SHARPE" in lines[1]
+
+
+def test_shape_track_record_is_not_truncated_by_default():
+    from alpha_agent.brain.shapes import shape_track_record
+
+    registry = {
+        "alphas": [
+            {
+                "id": f"a{index}",
+                "expression": f"rank(close{index})",
+                "metrics": {"sharpe": float(index)},
+                "checks": [],
+                "checks_pass_all": False,
+            }
+            for index in range(20)
+        ]
+    }
+    history = [
+        {"expression": f"rank(close{index})", "skeleton": "rank({signal})", "field": "close"}
+        for index in range(20)
+    ]
+    assert len(shape_track_record(registry, history)) == 20
+
+
+def test_propose_shapes_sends_the_whole_history_and_no_token_ceiling():
+    from alpha_agent.brain.shapes import propose_shapes
+
+    registry = {
+        "alphas": [
+            {
+                "id": "a1",
+                "date_created": "2026-12-01T00:00:00",
+                "expression": "rank(close)",
+                "metrics": {"sharpe": 1.6, "fitness": 1.1, "turnover": 0.2},
+                "checks": [],
+                "checks_pass_all": True,
+            },
+            {
+                "id": "a2",
+                "date_created": "2026-12-02T00:00:00",
+                "expression": "rank(volume)",
+                "metrics": {"sharpe": 0.4, "fitness": 0.2, "turnover": 0.3},
+                "checks": [{"name": "LOW_SHARPE", "result": "FAIL"}],
+                "checks_pass_all": False,
+            },
+        ]
+    }
+    client = _RecordingClient({"shapes": [{"skeleton": "rank(ts_corr({signal}, close, 40))"}]})
+    propose_shapes(client, n_shapes=1, catalog=_catalog(), registry=registry)
+    user_prompt = client.messages[-1]["content"]
+    assert "a1 | rank(close)" in user_prompt
+    assert "a2 | rank(volume)" in user_prompt
+    assert client.kwargs["max_tokens"] is None
+    assert client.kwargs["reasoning_effort"] == "max"

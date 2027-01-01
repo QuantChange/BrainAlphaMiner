@@ -132,6 +132,8 @@ def _shape_jobs(
     from alpha_agent.brain.verifier import verify_expression
 
     memory = build_success_memory(registry)
+    history = shapes.load_shape_history()
+    track_record = shapes.shape_track_record(registry, history)
     try:
         accepted, detail = shapes.propose_shapes(
             client,
@@ -141,6 +143,7 @@ def _shape_jobs(
             registry=registry,
             catalog=catalog,
             series=series_from_registry(registry),
+            track_record=track_record,
         )
     except Exception as error:  # noqa: BLE001 - the mechanical plan still stands
         return {
@@ -217,6 +220,7 @@ def _shape_jobs(
                     "how_it_spreads": proposal.how_it_spreads,
                     "large_cap_behaviour": proposal.large_cap_behaviour,
                     "expected_speed": proposal.expected_speed,
+                    "complexity": proposal.complexity,
                     "signature": proposal.signature,
                     # A proposal can pass a signature check only because the
                     # signature's measured independence is high; record both so
@@ -226,6 +230,8 @@ def _shape_jobs(
                 },
             }
         )
+
+    shapes.record_shape_jobs(jobs)
 
     return {
         "jobs": jobs,
@@ -237,6 +243,7 @@ def _shape_jobs(
             "n_tier0_available": sum(1 for row in ranked if row["tier"] == 0),
             "n_accepted": len(accepted),
             "n_jobs": len(jobs),
+            "n_track_record": len(track_record),
             "accepted": [proposal.to_dict() for proposal in accepted],
             "rejected": detail["rejected"],
             "usage": detail["summary"].get("usage"),

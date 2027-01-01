@@ -16,14 +16,23 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from alpha_agent.brain import structure
 from alpha_agent.brain.fields import load_catalog
+from alpha_agent.brain.hashing import BRAIN_ROOT
 from alpha_agent.brain.verifier import verify_expression
 
 PLACEHOLDER = "{signal}"
+
+# Every skeleton the model has proposed, with the expression it produced. The
+# registry keeps no link between a skeleton and the alpha it became, and the
+# jobs file is overwritten every cycle, so without this the model never sees
+# what its own ideas scored.
+SHAPE_HISTORY_PATH = BRAIN_ROOT / "shape_history.json"
 
 # The shape the planner already explores exhaustively. A proposal that reduces
 # to this is not new work.
@@ -41,24 +50,18 @@ planner cannot pick a sensible pair.
 ## What counts as success
 
 A shape is judged by whether the resulting alpha passes all eight platform
-checks. Across 1167 simulated alphas the failures break down like this:
+checks. Across <<N_ALPHAS>> simulated alphas the failures break down like this:
 
-- LOW_SUB_UNIVERSE_SHARPE — the most common failure, 45-51% of alphas. The
-  check compares the alpha's Sharpe on the largest-cap subset against a limit
-  derived from its overall Sharpe. A shape whose signal lives only in small
-  caps fails here even with a high headline Sharpe.
-- LOW_FITNESS — the second most common. Fitness is
-  `sharpe * sqrt(abs(returns) / max(turnover, 0.125))`, so a shape that trades
-  slowly earns few returns and caps out regardless of Sharpe.
-- CONCENTRATED_WEIGHT — 8-12% of alphas. Weights pile onto a handful of
-  instruments.
+<<FAILURE_BULLETS>>
 
-So the target is not "a high Sharpe". It is a Sharpe that survives on large
-caps, with enough turnover to earn returns, spread across many instruments.
+So the target is not "a high Sharpe" alone. It is a Sharpe that survives on
+large caps, with enough turnover to earn returns, spread across many
+instruments.
 
 ## What has actually worked
 
-Of the 15 submitted alphas, 87% pass the signal through `ts_rank` and most wrap
+Of the <<N_SUBMITTED>> submitted alphas, <<TS_RANK_SHARE>> pass the signal
+through `ts_rank` and most wrap
 that in a cross-sectional `rank` before any combination. When two terms are
 combined, the combination is a sum of separately ranked terms, not a product.
 The recurring patterns are:
@@ -69,10 +72,11 @@ The recurring patterns are:
     rank(ts_rank(A, N)) + rank(ts_rank(B, N))
 
 Measured over the whole registry, shapes containing a product or quotient
-actually pass slightly more often (10.9% vs 6.0%), so avoid them for their own
-sake is not the lesson. The lesson is that the outer `rank` and the inner
-`ts_rank` are what spread the signal across the cross-section, and removing
-them is what causes concentration and sub-universe failures.
+actually pass slightly more often (<<PRODUCT_RATE>> vs <<PLAIN_RATE>>), so
+avoid them for their own sake is not the lesson. The lesson is that the outer
+`rank` and the inner `ts_rank` are what spread the signal across the
+cross-section, and removing them is what causes concentration and sub-universe
+failures.
 
 ## Constraints, all enforced by a verifier after you answer
 
@@ -85,13 +89,11 @@ them is what causes concentration and sub-universe failures.
 
 ## How complex a skeleton may be
 
-Simple skeletons are not the whole answer. Across 1319 simulated alphas nothing
-has ever been tried above eight operators, and the space between six and eight
-holds twelve alphas in total. The measurable evidence does not punish
-complexity: among single-statement alphas, six operators show a median
-out-of-sample Sharpe of 1.33 against 0.26 for one to three, and four operators
-are independent of the submitted pool 72.9% of the time against 55.1% for one
-to three.
+Simple skeletons are not the whole answer, and complexity is not automatically
+better either. <<OP_SPACE>> The measurable evidence does not punish complexity:
+among single-statement alphas, six operators show a median out-of-sample Sharpe
+of 1.33 against 0.26 for one to three, and four operators are independent of
+the submitted pool 72.9% of the time against 55.1% for one to three.
 
 So propose a range: up to 6 time-series operators and up to 4 fields besides
 `{signal}`. Include both short skeletons and long ones in the same batch — a
@@ -132,6 +134,19 @@ Saturated structural signatures, avoid these:
 
 Distilled rules from completed sweeps:
 {rules}
+
+Everything already simulated, oldest first. This is the complete record, not a
+selection. Read it before you answer: a skeleton that has already been tried and
+failed is not a new idea, and the fields that keep producing passing alphas are
+the ones worth reshaping.
+{history}
+
+Your own past proposals and how they actually scored:
+{track_record}
+
+These are skeletons you already proposed, already simulated on the field named.
+One that scored badly there will score badly again. One that scored well but
+failed a named check needs that check fixed, not the same shape repeated.
 
 For each skeleton return:
 - skeleton: the template, containing at least one `{{signal}}`
@@ -250,11 +265,13 @@ def _submitted_signatures(registry: dict[str, Any], catalog: dict[str, Any]) -> 
 # kept moderate: at 0.8 the same prompt produced between two and six accepted
 # skeletons across runs, which makes a result hard to reproduce.
 SHAPE_TEMPERATURE = 0.5
-SHAPE_REASONING_EFFORT = "high"
-# Reasoning tokens count toward max_tokens. A measured call spent 5576 tokens
-# reasoning and 740 on the answer, so a ceiling of 8000 leaves almost no room
-# when the model reasons longer and truncates the JSON mid-string.
-SHAPE_MAX_TOKENS = 16000
+# The model lists low, high and max, so high was never the ceiling.
+SHAPE_REASONING_EFFORT = "max"
+# No ceiling of our own. Reasoning tokens count toward max_tokens, so any limit
+# we set is a limit on how long the model may think before it has to answer, and
+# a call that reaches it truncates the JSON mid-string. The client sends the
+# model's own maximum instead.
+SHAPE_MAX_TOKENS = None
 
 # A structural signature is only a proxy for "will this correlate with the
 # pool". Measured on the registry it is a poor one for single-statement shapes:
@@ -380,6 +397,248 @@ def validate_shape(
     return proposal
 
 
+FAILURE_EXPLANATIONS = {
+    "LOW_SUB_UNIVERSE_SHARPE": (
+        "The check compares the alpha's Sharpe on the largest-cap subset against a limit "
+        "derived from its overall Sharpe. A shape whose signal lives only in small caps "
+        "fails here even with a high headline Sharpe."
+    ),
+    "LOW_FITNESS": (
+        "Fitness is `sharpe * sqrt(abs(returns) / max(turnover, 0.125))`, so a shape that "
+        "trades slowly earns few returns and caps out regardless of Sharpe."
+    ),
+    "LOW_SHARPE": "The headline Sharpe is under the 1.25 limit.",
+    "CONCENTRATED_WEIGHT": "Weights pile onto a handful of instruments.",
+    "HIGH_TURNOVER": "Turnover is above the limit, which also drags fitness down.",
+    "LOW_TURNOVER": "Turnover is under the floor, so the alpha cannot earn returns.",
+    "SELF_CORRELATION": "It correlates above 0.70 with an alpha already submitted.",
+    "IS_OOS_DIVERGENCE": "In-sample and out-of-sample Sharpe diverge too far.",
+    "OOS_WEAK": "Out-of-sample Sharpe is too weak.",
+    "DUPLICATE_FAMILY": "The expression duplicates one already in the registry.",
+}
+
+
+def _registry_metric(alpha: dict[str, Any], key: str) -> float | None:
+    try:
+        value = float((alpha.get("metrics") or {}).get(key))
+    except (TypeError, ValueError):
+        return None
+    return None if value != value else value
+
+
+def _failed_checks(alpha: dict[str, Any]) -> list[str]:
+    return [
+        str(check.get("name"))
+        for check in (alpha.get("checks") or [])
+        if str(check.get("result", "")).upper() == "FAIL" and check.get("name")
+    ]
+
+
+def load_shape_history(path: Path = SHAPE_HISTORY_PATH) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    records = payload.get("proposals") if isinstance(payload, dict) else payload
+    if not isinstance(records, list):
+        return []
+    return [item for item in records if isinstance(item, dict)]
+
+
+def record_shape_jobs(jobs: list[dict[str, Any]], path: Path = SHAPE_HISTORY_PATH) -> int:
+    """Append proposed skeletons to the durable history, keyed by expression."""
+    history = load_shape_history(path)
+    known = {str(item.get("expression") or "").strip() for item in history}
+    added = 0
+    for job in jobs:
+        if str(job.get("kind") or "") not in {"shape", "shape_control"}:
+            continue
+        expression = str(job.get("expression") or "").strip()
+        if not expression or expression in known:
+            continue
+        scan = job.get("scan") or {}
+        history.append(
+            {
+                "expression": expression,
+                "field": str(job.get("family") or ""),
+                "skeleton": str(scan.get("skeleton") or ""),
+                "mechanism": str(scan.get("mechanism") or ""),
+                "signature": str(scan.get("signature") or ""),
+                "complexity": str(scan.get("complexity") or ""),
+                "control": str(job.get("kind")) == "shape_control",
+            }
+        )
+        known.add(expression)
+        added += 1
+    if added:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"proposals": history}, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        tmp.replace(path)
+    return added
+
+
+def shape_track_record(
+    registry: dict[str, Any],
+    history: list[dict[str, Any]],
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Join proposed skeletons to their measured outcomes.
+
+    The join is on the expression, which is deterministic once the field fills
+    the placeholder, so the registry needs no extra bookkeeping.
+    """
+    by_expression = {
+        str(alpha.get("expression") or "").strip(): alpha
+        for alpha in registry.get("alphas", [])
+        if isinstance(alpha, dict) and str(alpha.get("expression") or "").strip()
+    }
+    rows: list[dict[str, Any]] = []
+    for item in history:
+        alpha = by_expression.get(str(item.get("expression") or "").strip())
+        if alpha is None:
+            continue
+        rows.append(
+            {
+                "skeleton": str(item.get("skeleton") or ""),
+                "field": str(item.get("field") or ""),
+                "control": bool(item.get("control")),
+                "sharpe": _registry_metric(alpha, "sharpe"),
+                "fitness": _registry_metric(alpha, "fitness"),
+                "failures": _failed_checks(alpha),
+                "passed": bool(alpha.get("checks_pass_all")),
+            }
+        )
+    rows.sort(key=lambda row: row["sharpe"] if row["sharpe"] is not None else -99.0, reverse=True)
+    return rows[:limit] if limit else rows
+
+
+def _format_metric(value: float | None, spec: str) -> str:
+    return "n/a" if value is None else format(value, spec)
+
+
+def render_history(registry: dict[str, Any]) -> str:
+    """Every alpha that produced a result, oldest first.
+
+    The context window is a million tokens and the whole record is about a tenth
+    of that, so nothing has to be summarised away or dropped.
+    """
+    rows = [
+        alpha
+        for alpha in registry.get("alphas", [])
+        if isinstance(alpha, dict) and str(alpha.get("expression") or "").strip()
+    ]
+    rows.sort(key=lambda alpha: str(alpha.get("date_created") or ""))
+    lines: list[str] = []
+    for alpha in rows:
+        expression = " ".join(str(alpha["expression"]).split())
+        sharpe = _registry_metric(alpha, "sharpe")
+        if sharpe is None:
+            outcome = "no result"
+        else:
+            verdict = (
+                "PASS"
+                if alpha.get("checks_pass_all")
+                else "FAIL " + (",".join(_failed_checks(alpha)) or "unrecorded")
+            )
+            outcome = (
+                f"sharpe {_format_metric(sharpe, '.2f')} "
+                f"fitness {_format_metric(_registry_metric(alpha, 'fitness'), '.2f')} "
+                f"turnover {_format_metric(_registry_metric(alpha, 'turnover'), '.3f')} "
+                f"| {verdict}"
+            )
+        lines.append(f"{alpha.get('id')} | {expression} | {outcome}")
+    return "\n".join(lines) or "- nothing has been simulated yet"
+
+
+def render_track_record(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "- none of your proposals has been simulated yet"
+    lines: list[str] = []
+    for row in rows:
+        sharpe = "n/a" if row["sharpe"] is None else f"{row['sharpe']:.2f}"
+        fitness = "n/a" if row["fitness"] is None else f"{row['fitness']:.2f}"
+        verdict = (
+            "passed every check"
+            if row["passed"]
+            else "failed " + (", ".join(row["failures"][:4]) or "an unrecorded check")
+        )
+        control = " [canonical control]" if row["control"] else ""
+        lines.append(
+            f"- {row['skeleton']} on {row['field']}{control}: "
+            f"Sharpe {sharpe}, fitness {fitness}, {verdict}"
+        )
+    return "\n".join(lines)
+
+
+def prompt_facts(registry: dict[str, Any], catalog: dict[str, Any]) -> dict[str, str]:
+    """Registry facts the prompt states, computed rather than remembered.
+
+    Each of these was a hardcoded string, and one had drifted far enough to
+    mislead: the prompt claimed the six-to-eight operator band held twelve
+    alphas when it held hundreds.
+    """
+    entries = [
+        (alpha, structure.analyze_structure(str(alpha["expression"]), catalog))
+        for alpha in registry.get("alphas", [])
+        if isinstance(alpha, dict) and str(alpha.get("expression") or "").strip()
+    ]
+    n = len(entries)
+
+    failures: Counter[str] = Counter()
+    for alpha, _ in entries:
+        failures.update(set(_failed_checks(alpha)))
+    bullets = []
+    for name, count in failures.most_common(3):
+        share = 100.0 * count / n if n else 0.0
+        explanation = FAILURE_EXPLANATIONS.get(name, "")
+        bullets.append(f"- {name} — {share:.0f}% of alphas. {explanation}".rstrip())
+
+    submitted = [
+        (alpha, analysis)
+        for alpha, analysis in entries
+        if str(alpha.get("status") or "").upper() == "ACTIVE"
+    ]
+    ts_rank = sum(1 for _, analysis in submitted if "ts_rank" in (analysis.get("operators") or []))
+
+    def _pass_rate(predicate) -> str:
+        subset = [alpha for alpha, _ in entries if predicate(str(alpha["expression"]))]
+        if not subset:
+            return "n/a"
+        passing = sum(1 for alpha in subset if alpha.get("checks_pass_all"))
+        return f"{100.0 * passing / len(subset):.1f}%"
+
+    op_counts = Counter(len(analysis.get("operators") or []) for _, analysis in entries)
+    mode_ops, mode_n = op_counts.most_common(1)[0] if op_counts else (0, 0)
+    max_ops = max(op_counts) if op_counts else 0
+
+    return {
+        "N_ALPHAS": str(n),
+        "FAILURE_BULLETS": "\n".join(bullets) or "- no failures recorded yet",
+        "N_SUBMITTED": str(len(submitted)),
+        "TS_RANK_SHARE": f"{100.0 * ts_rank / len(submitted):.0f}%" if submitted else "none",
+        "PRODUCT_RATE": _pass_rate(lambda expression: "*" in expression or "/" in expression),
+        "PLAIN_RATE": _pass_rate(
+            lambda expression: "*" not in expression and "/" not in expression
+        ),
+        "OP_SPACE": (
+            f"Across {n} simulated alphas the most-used skeleton size is {mode_ops} distinct "
+            f"operators ({mode_n} alphas), and nothing above {max_ops} has ever been tried."
+        ),
+    }
+
+
+def build_system_prompt(facts: dict[str, str]) -> str:
+    prompt = SHAPE_SYSTEM_PROMPT
+    for token, value in facts.items():
+        prompt = prompt.replace(f"<<{token}>>", value)
+    return prompt
+
+
 def propose_shapes(
     client: Any,
     n_shapes: int = 6,
@@ -388,6 +647,7 @@ def propose_shapes(
     registry: dict[str, Any] | None = None,
     catalog: dict[str, Any] | None = None,
     series: dict[str, dict[str, float]] | None = None,
+    track_record: list[dict[str, Any]] | None = None,
 ) -> tuple[list[ShapeProposal], dict[str, Any]]:
     """Ask the model for skeletons, then keep only the ones that survive validation."""
     catalog = catalog or load_catalog()
@@ -406,13 +666,15 @@ def propose_shapes(
         canonical=CANONICAL_SHAPE,
         saturated="\n".join(sorted(saturated)) or "- none",
         rules=rules,
+        history=render_history(registry),
+        track_record=render_track_record(track_record or []),
     )
-    # Reasoning tokens count toward max_tokens, so a thinking call needs a much
-    # larger ceiling than the JSON alone would: at 2400 the model can spend the
-    # whole budget reasoning and truncate the answer.
+    # Reasoning tokens count toward max_tokens, so any ceiling we set is a ceiling
+    # on how long the model may think before it must answer. None is passed here
+    # and the client sends the model's own maximum.
     content, usage = client.chat(
         [
-            {"role": "system", "content": SHAPE_SYSTEM_PROMPT},
+            {"role": "system", "content": build_system_prompt(prompt_facts(registry, catalog))},
             {"role": "user", "content": user_prompt},
         ],
         temperature=SHAPE_TEMPERATURE,

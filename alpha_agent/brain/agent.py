@@ -135,7 +135,6 @@ Return:
     content, usage = client.chat(
         messages,
         temperature=0.7,
-        max_tokens=3000,
         json_mode=True,
         thinking=False,
     )
