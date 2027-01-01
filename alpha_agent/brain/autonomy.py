@@ -147,22 +147,41 @@ def _shape_jobs(
             "report": {"error": f"{type(error).__name__}: {error}", "n_accepted": 0},
         }
 
+    # An untested field is preferred, but a field whose canonical shape already
+    # failed is a better use of a *new* shape than repeating a shape that has
+    # already been tried on it. So untested fields come first, then unproven
+    # ones — never a field the pool has fully covered.
+    from alpha_agent.brain.correlate import series_from_registry, submitted_ids
+
     tried = {state.field_id for state in ledger.fields.values()}
     occupied = planner.occupied_categories(registry, catalog)
-    candidates = [
+    pool = [
         entry
         for entry in planner.candidate_fields(catalog, ledger, min_coverage, None, occupied)
-        if str(entry["id"]) not in tried
     ]
+    untested = [entry for entry in pool if str(entry["id"]) not in tried]
+    unproven_names = planner.unproven_fields(
+        registry,
+        ledger,
+        series_from_registry(registry),
+        submitted_ids(registry),
+    )
+    unproven = [
+        entry
+        for entry in pool
+        if str(entry["id"]) in tried and str(entry["id"]) in unproven_names
+    ]
+    candidates = untested or unproven
     if not candidates:
         return {
             "jobs": [],
             "report": {
                 "n_accepted": len(accepted),
-                "error": "no untested field left to pair the shapes with",
+                "error": "no untested or unproven field left to pair the shapes with",
             },
         }
     signal = str(candidates[0]["id"])
+    signal_origin = "untested" if untested else "unproven"
 
     jobs: list[dict[str, Any]] = []
     # Control: the canonical shape on the same field. Without it a shape result
@@ -219,6 +238,9 @@ def _shape_jobs(
         "jobs": jobs,
         "report": {
             "signal": signal,
+            "signal_origin": signal_origin,
+            "n_untested_available": len(untested),
+            "n_unproven_available": len(unproven),
             "n_accepted": len(accepted),
             "n_jobs": len(jobs),
             "accepted": [proposal.to_dict() for proposal in accepted],

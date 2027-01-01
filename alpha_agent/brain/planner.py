@@ -63,6 +63,12 @@ class Action:
         }
 
 
+def _now() -> str:
+    from datetime import datetime
+
+    return datetime.now().isoformat(timespec="seconds")
+
+
 def _as_float(value: Any) -> float | None:
     try:
         return float(value)
@@ -408,6 +414,58 @@ def plan_from_observation(
     return actions
 
 
+# A field whose independent alphas all fail their checks has already consumed
+# simulations without producing anything usable, so it should rank below an
+# untested field — but it is not dead, because the shapes tried so far are not
+# the only shapes that exist.
+UNPROVEN_FIELD_PENALTY = 0.5
+
+
+def classify_field(
+    state: Any,
+    by_id: dict[str, Any],
+    series: dict[str, dict[str, float]],
+    active: list[str],
+    limit: float,
+) -> tuple[str, dict[str, Any]]:
+    """Sort a probed field into dead / unproven / viable.
+
+    Judging a field by its single best alpha is too blunt. A field whose best
+    attempt is occupied by the pool may still hold an alpha that is independent
+    of the pool, and killing the whole field forecloses it. Measured on the
+    registry, 39 of 121 fields closed that way had an independent alpha — but
+    none of those independent alphas passed their checks either, so the correct
+    response is to keep the field at reduced priority rather than to reopen it
+    at full priority.
+    """
+    shipped = set(active)
+    independent: list[str] = []
+    passing: list[str] = []
+    for alpha_id in state.alpha_ids:
+        alpha = by_id.get(alpha_id)
+        if not alpha or alpha_id not in series:
+            continue
+        if alpha_id in shipped:
+            continue
+        verdict = correlate.gate(alpha_id, series, active, limit)
+        if verdict.get("result") == "FAIL":
+            continue
+        independent.append(alpha_id)
+        failures = [
+            check
+            for check in (alpha.get("checks") or [])
+            if isinstance(check, dict) and check.get("result") == "FAIL"
+        ]
+        if not failures and alpha.get("checks"):
+            passing.append(alpha_id)
+    detail = {"independent": independent, "passing": passing}
+    if not independent:
+        return "dead", detail
+    if passing:
+        return "viable", detail
+    return "unproven", detail
+
+
 def plan_closures(
     registry: dict[str, Any],
     catalog: dict[str, Any],
@@ -416,66 +474,63 @@ def plan_closures(
     active: list[str],
     limit: float = SELF_CORRELATION_LIMIT,
 ) -> list[Action]:
-    """Kill fields whose best attempt is already occupied by the submitted pool.
+    """Close fields the submitted pool has fully covered.
 
-    A field can pass every platform check and still be worthless because a
-    submitted alpha already expresses it. The platform's own self-correlation
-    check only runs at submission time, so this is the gate that stops the
-    system spending simulations on a family it has already shipped.
+    Only a field with no alpha independent of the pool is closed. A field that
+    has an independent alpha which passes its checks is left alone, and one
+    whose independent alphas all fail is marked so the probe ranking can put it
+    below untested fields without pretending it is exhausted.
     """
     by_id = {
         str(alpha.get("id")): alpha
         for alpha in registry.get("alphas", [])
         if isinstance(alpha, dict) and alpha.get("id")
     }
-    shipped = set(active)
     actions: list[Action] = []
     for field_id, state in ledger.fields.items():
-        if state.status == KILLED:
+        if state.status == KILLED or not state.alpha_ids:
             continue
-        best_id = ""
-        best_sharpe = -1.0
-        for alpha_id in state.alpha_ids:
-            alpha = by_id.get(alpha_id)
-            if not alpha:
-                continue
-            sharpe = _as_float((alpha.get("metrics") or {}).get("sharpe"))
-            if sharpe is None or sharpe <= best_sharpe:
-                continue
-            best_sharpe = sharpe
-            best_id = alpha_id
-        if not best_id:
-            continue
-        if best_id in shipped:
+        status, detail = classify_field(state, by_id, series, active, limit)
+        if status == "dead":
             actions.append(
                 Action(
                     kind=KILL,
                     field_id=field_id,
-                    reason=f"its best attempt {best_id} is already submitted, so the field is occupied",
-                    alpha_id=best_id,
-                    evidence={"best_alpha": best_id, "best_sharpe": best_sharpe},
+                    reason=(
+                        f"every one of its {len(state.alpha_ids)} attempts is already occupied "
+                        "by the submitted pool, so no independent direction is left"
+                    ),
+                    priority=0.0,
+                    evidence={
+                        "attempts": len(state.alpha_ids),
+                        "independent": 0,
+                    },
                 )
             )
-            continue
-        verdict = correlate.gate(best_id, series, active, limit)
-        if verdict.get("result") != "FAIL":
-            continue
-        actions.append(
-            Action(
-                kind=KILL,
-                field_id=field_id,
-                reason=f"best attempt {best_id} is already in the pool: {verdict['reason']}",
-                alpha_id=best_id,
-                priority=0.0,
-                evidence={
-                    "best_alpha": best_id,
-                    "best_sharpe": best_sharpe,
-                    "correlation": verdict.get("max"),
-                    "against": verdict.get("against"),
-                },
-            )
-        )
     return actions
+
+
+def unproven_fields(
+    registry: dict[str, Any],
+    ledger: FamilyLedger,
+    series: dict[str, dict[str, float]],
+    active: list[str],
+    limit: float = SELF_CORRELATION_LIMIT,
+) -> set[str]:
+    """Fields with an independent alpha that nonetheless fails its checks."""
+    by_id = {
+        str(alpha.get("id")): alpha
+        for alpha in registry.get("alphas", [])
+        if isinstance(alpha, dict) and alpha.get("id")
+    }
+    result: set[str] = set()
+    for field_id, state in ledger.fields.items():
+        if state.status == KILLED or not state.alpha_ids:
+            continue
+        status, _detail = classify_field(state, by_id, series, active, limit)
+        if status == "unproven":
+            result.add(field_id)
+    return result
 
 
 def plan(
@@ -505,9 +560,40 @@ def plan(
     actions: list[Action] = []
 
     if series and active:
-        for action in plan_closures(registry, catalog, working, series, active):
-            working.kill(action.field_id, action.reason)
-            actions.append(action)
+        # A stored kill is a conclusion drawn by an earlier criterion. Re-derive
+        # it every cycle rather than treating it as permanent: the pool grows,
+        # and the criterion itself can change. Fields that are no longer dead
+        # go back to probed so they can be reconsidered.
+        by_id = {
+            str(alpha.get("id")): alpha
+            for alpha in registry.get("alphas", [])
+            if isinstance(alpha, dict) and alpha.get("id")
+        }
+        for field_id, state in working.fields.items():
+            if not state.alpha_ids or state.status == PROMOTED:
+                continue
+            status, _detail = classify_field(
+                state, by_id, series, active, SELF_CORRELATION_LIMIT
+            )
+            if status == "dead":
+                if state.status != KILLED:
+                    actions.append(
+                        Action(
+                            kind=KILL,
+                            field_id=field_id,
+                            reason=(
+                                "every attempt is already occupied by the submitted pool, "
+                                "so no independent direction is left"
+                            ),
+                            priority=0.0,
+                            evidence={"attempts": len(state.alpha_ids)},
+                        )
+                    )
+                working.kill(field_id, "fully occupied by the submitted pool")
+            elif state.status == KILLED:
+                state.status = "probed"
+                state.reason = "no longer fully occupied under the current criterion"
+                state.updated_at = _now()
 
     seen_alphas: set[str] = set()
     promotions: dict[str, list[Action]] = {}

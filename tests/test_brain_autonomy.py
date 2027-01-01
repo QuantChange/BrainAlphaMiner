@@ -487,3 +487,180 @@ def test_job_writer_preserves_the_planned_decay():
     assert len(jobs) == 1
     assert jobs[0]["settings"]["decay"] == 16
     assert jobs[0]["job_id"].endswith("w500_d16_neg")
+
+
+# --- field classification ------------------------------------------------
+
+
+def _series(values: dict[str, list[float]]) -> dict[str, dict[str, float]]:
+    return {
+        key: {f"2020-01-{day:02d}": value for day, value in enumerate(row, start=1)}
+        for key, row in values.items()
+    }
+
+
+def _alpha(alpha_id: str, sharpe: float, failing: list[str] | None = None) -> dict:
+    checks = [{"name": name, "result": "FAIL"} for name in (failing or [])]
+    checks.append({"name": "LOW_SHARPE", "result": "PASS", "value": sharpe})
+    return {"id": alpha_id, "metrics": {"sharpe": sharpe}, "checks": checks}
+
+
+def _state(alpha_ids: list[str]):
+    from alpha_agent.brain.family_ledger import FieldState
+
+    return FieldState(field_id="f", alpha_ids=list(alpha_ids))
+
+
+def test_field_with_every_attempt_occupied_is_dead():
+    from alpha_agent.brain.planner import classify_field
+
+    by_id = {"a": _alpha("a", 1.5), "b": _alpha("b", 1.2), "shipped": _alpha("shipped", 1.4)}
+    series = _series(
+        {
+            "a": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "b": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "shipped": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+        }
+    )
+    status, detail = classify_field(_state(["a", "b"]), by_id, series, ["shipped"], 0.70)
+    assert status == "dead"
+    assert detail["independent"] == []
+
+
+def test_field_with_an_independent_but_failing_alpha_is_unproven():
+    from alpha_agent.brain.planner import classify_field
+
+    by_id = {
+        "occupied": _alpha("occupied", 1.5),
+        "independent": _alpha("independent", 0.4, ["LOW_SHARPE", "LOW_FITNESS"]),
+        "shipped": _alpha("shipped", 1.4),
+    }
+    series = _series(
+        {
+            "occupied": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "shipped": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            # Uncorrelated with the pool, so it counts as independent.
+            "independent": [float((index * 7) % 13) for index in range(40)],
+        }
+    )
+    status, detail = classify_field(
+        _state(["occupied", "independent"]), by_id, series, ["shipped"], 0.70
+    )
+    assert status == "unproven"
+    assert detail["independent"] == ["independent"]
+    assert detail["passing"] == []
+
+
+def test_field_with_an_independent_passing_alpha_is_viable():
+    from alpha_agent.brain.planner import classify_field
+
+    by_id = {
+        "occupied": _alpha("occupied", 1.5),
+        "winner": _alpha("winner", 1.3),
+        "shipped": _alpha("shipped", 1.4),
+    }
+    series = _series(
+        {
+            "occupied": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "shipped": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "winner": [float((index * 7) % 13) for index in range(40)],
+        }
+    )
+    status, detail = classify_field(_state(["occupied", "winner"]), by_id, series, ["shipped"], 0.70)
+    assert status == "viable"
+    assert detail["passing"] == ["winner"]
+
+
+def test_a_submitted_alpha_never_counts_as_independent():
+    from alpha_agent.brain.planner import classify_field
+
+    by_id = {"self": _alpha("self", 1.5)}
+    series = _series({"self": [1.0, 2.0, 3.0, 4.0, 5.0] * 8})
+    # The field's only attempt is itself in the pool.
+    status, detail = classify_field(_state(["self"]), by_id, series, ["self"], 0.70)
+    assert status == "dead"
+    assert detail["independent"] == []
+
+
+def test_plan_closures_only_kills_dead_fields():
+    from alpha_agent.brain.family_ledger import FamilyLedger, FieldState
+    from alpha_agent.brain.planner import plan_closures
+
+    registry = {
+        "alphas": [
+            _alpha("dead1", 1.5),
+            _alpha("dead2", 1.2),
+            _alpha("open", 0.4, ["LOW_SHARPE"]),
+            _alpha("shipped", 1.4),
+        ]
+    }
+    series = _series(
+        {
+            "dead1": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "dead2": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "shipped": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+            "open": [float((index * 7) % 13) for index in range(40)],
+        }
+    )
+    ledger = FamilyLedger(
+        {
+            "dead_field": FieldState(field_id="dead_field", alpha_ids=["dead1", "dead2"]),
+            "open_field": FieldState(field_id="open_field", alpha_ids=["open"]),
+        }
+    )
+    actions = plan_closures(registry, {"fields": []}, ledger, series, ["shipped"])
+    killed = {action.field_id for action in actions}
+    assert killed == {"dead_field"}
+
+
+def test_a_previously_killed_field_is_reopened_when_it_stops_being_dead():
+    from alpha_agent.brain.family_ledger import KILLED, FamilyLedger, FieldState
+    from alpha_agent.brain.planner import plan
+
+    registry = {
+        "alphas": [
+            _alpha("a1", 1.5, ["LOW_FITNESS"]),
+            _alpha("shipped", 1.4),
+        ]
+    }
+    # The field's only attempt used to be occupied; now it is not.
+    series = _series(
+        {
+            "a1": [float((index * 7) % 13) for index in range(40)],
+            "shipped": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+        }
+    )
+    ledger = FamilyLedger(
+        {"f": FieldState(field_id="f", alpha_ids=["a1"], status=KILLED, reason="old criterion")}
+    )
+    result = plan(
+        registry,
+        {"fields": [{"id": "f", "usable_matrix": True, "coverage": 1.0, "category": "X"}]},
+        ledger,
+        series=series,
+        active=["shipped"],
+        max_probes=0,
+        use_ucb=False,
+    )
+    # The stored kill was re-derived, not trusted.
+    assert not any(action["kind"] == "kill" and action["field_id"] == "f" for action in result["actions"])
+
+
+def test_unproven_fields_are_reported_separately():
+    from alpha_agent.brain.family_ledger import FamilyLedger, FieldState
+    from alpha_agent.brain.planner import unproven_fields
+
+    registry = {
+        "alphas": [
+            _alpha("weak", 0.4, ["LOW_SHARPE"]),
+            _alpha("shipped", 1.4),
+        ]
+    }
+    series = _series(
+        {
+            "weak": [float((index * 7) % 13) for index in range(40)],
+            "shipped": [1.0, 2.0, 3.0, 4.0, 5.0] * 8,
+        }
+    )
+    ledger = FamilyLedger({"f": FieldState(field_id="f", alpha_ids=["weak"])})
+    assert unproven_fields(registry, ledger, series, ["shipped"]) == {"f"}
