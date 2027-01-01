@@ -81,8 +81,27 @@ them is what causes concentration and sub-universe failures.
   ts_kurtosis, ts_decay_exp_window, clamp, truncate, keep, tanh, fraction.
 - `hump` takes exactly one positional argument and its threshold must be the
   `hump=` keyword.
-- At most 3 time-series operators and 2 fields besides `{signal}`.
 - No Python syntax, no assignment, no future data.
+
+## How complex a skeleton may be
+
+Simple skeletons are not the whole answer. Across 1319 simulated alphas nothing
+has ever been tried above eight operators, and the space between six and eight
+holds twelve alphas in total. The measurable evidence does not punish
+complexity: among single-statement alphas, six operators show a median
+out-of-sample Sharpe of 1.33 against 0.26 for one to three, and four operators
+are independent of the submitted pool 72.9% of the time against 55.1% for one
+to three.
+
+So propose a range: up to 6 time-series operators and up to 4 fields besides
+`{signal}`. Include both short skeletons and long ones in the same batch — a
+batch of only simple shapes wastes the unexplored space, and a batch of only
+elaborate ones loses the cheap wins.
+
+Prefer complexity that earns its place. A second field should be there because
+it removes something from the first, not because it adds a correlated signal:
+combining two legs of the same family raises correlation with the pool rather
+than lowering it.
 
 ## Measured dead ends, do not re-propose these
 
@@ -120,6 +139,7 @@ For each skeleton return:
 - how_it_spreads: why the weights will not concentrate on a few instruments
 - large_cap_behaviour: why the signal survives on the largest-cap subset
 - expected_speed: "fast", "medium" or "slow", with the reason
+- complexity: "simple" for up to 4 operators, "complex" for more
 
 Do not propose a skeleton merely because it is different. A shape earns its
 simulation by having a reason to spread across the cross-section and to
@@ -127,7 +147,7 @@ survive on large caps.
 
 Return:
 {{"shapes": [{{"skeleton": "...", "mechanism": "...", "how_it_spreads": "...",
-"large_cap_behaviour": "...", "expected_speed": "..."}}]}}
+"large_cap_behaviour": "...", "expected_speed": "...", "complexity": "..."}}]}}
 """
 
 
@@ -139,6 +159,7 @@ class ShapeProposal:
     how_it_spreads: str = ""
     large_cap_behaviour: str = ""
     expected_speed: str = ""
+    complexity: str = ""
     rejected: str = ""
     signature: str = ""
     signature_independence: float | None = None
@@ -153,6 +174,7 @@ class ShapeProposal:
             "how_it_spreads": self.how_it_spreads,
             "large_cap_behaviour": self.large_cap_behaviour,
             "expected_speed": self.expected_speed,
+            "complexity": self.complexity,
             "rejected": self.rejected,
             "signature": self.signature,
             "signature_independence": self.signature_independence,
@@ -420,6 +442,7 @@ def propose_shapes(
         proposal.how_it_spreads = str(item.get("how_it_spreads") or "").strip()
         proposal.large_cap_behaviour = str(item.get("large_cap_behaviour") or "").strip()
         proposal.expected_speed = str(item.get("expected_speed") or "").strip()
+        proposal.complexity = str(item.get("complexity") or "").strip()
         (rejected if proposal.rejected else accepted).append(proposal)
 
     summary = {
