@@ -69,6 +69,7 @@ class DeepSeekClient:
         max_tokens: int = 2000,
         json_mode: bool = True,
         thinking: bool = False,
+        reasoning_effort: str | None = None,
     ) -> tuple[str, DeepSeekUsage]:
         estimated = self._estimated_call_rmb(messages, max_tokens)
         if self.spent_rmb + estimated > self.hard_stop_rmb:
@@ -84,6 +85,8 @@ class DeepSeekClient:
             "max_tokens": max_tokens,
             "thinking": {"type": "enabled" if thinking else "disabled"},
         }
+        if thinking and reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 

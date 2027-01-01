@@ -223,6 +223,17 @@ def _submitted_signatures(registry: dict[str, Any], catalog: dict[str, Any]) -> 
     return signatures
 
 
+# Proposing a shape means reasoning about why its weights will spread and why it
+# survives on large caps, so the model thinks before answering. Temperature is
+# kept moderate: at 0.8 the same prompt produced between two and six accepted
+# skeletons across runs, which makes a result hard to reproduce.
+SHAPE_TEMPERATURE = 0.5
+SHAPE_REASONING_EFFORT = "high"
+# Reasoning tokens count toward max_tokens. A measured call spent 5576 tokens
+# reasoning and 740 on the answer, so a ceiling of 8000 leaves almost no room
+# when the model reasons longer and truncates the JSON mid-string.
+SHAPE_MAX_TOKENS = 16000
+
 # A structural signature is only a proxy for "will this correlate with the
 # pool". Measured on the registry it is a poor one for single-statement shapes:
 # the busiest saturated signature has a median within-group correlation of 0.24
@@ -374,15 +385,19 @@ def propose_shapes(
         saturated="\n".join(sorted(saturated)) or "- none",
         rules=rules,
     )
+    # Reasoning tokens count toward max_tokens, so a thinking call needs a much
+    # larger ceiling than the JSON alone would: at 2400 the model can spend the
+    # whole budget reasoning and truncate the answer.
     content, usage = client.chat(
         [
             {"role": "system", "content": SHAPE_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
-        temperature=0.8,
-        max_tokens=2400,
+        temperature=SHAPE_TEMPERATURE,
+        max_tokens=SHAPE_MAX_TOKENS,
         json_mode=True,
-        thinking=False,
+        thinking=True,
+        reasoning_effort=SHAPE_REASONING_EFFORT,
     )
     payload = _extract_json(content)
     raw = payload.get("shapes")
