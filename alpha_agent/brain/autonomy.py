@@ -156,7 +156,7 @@ def _shape_jobs(
     # field with no signal.
     series = series_from_registry(registry)
     active = submitted_ids(registry)
-    ranked = planner.shape_candidate_fields(registry, ledger, series, active)
+    ranked = planner.shape_candidate_fields(registry, ledger, series, active, catalog=catalog)
     if not ranked:
         return {
             "jobs": [],

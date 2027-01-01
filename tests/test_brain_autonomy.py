@@ -800,6 +800,15 @@ def test_exhausted_field_is_closed():
     assert detail["recent_occupied"] == detail["recent_window"]
 
 
+def _shape_catalog(*field_ids: str) -> dict:
+    return {
+        "fields": [
+            {"id": field_id, "usable_matrix": True, "coverage": 1.0, "semantic_tags": ["other"]}
+            for field_id in field_ids
+        ]
+    }
+
+
 def test_shape_candidates_prefer_exhausted_but_strong_fields():
     # The canonical levers and a proposed skeleton are different levers, so the
     # best shape target is a field with real signal whose cheap levers are spent.
@@ -810,10 +819,14 @@ def test_shape_candidates_prefer_exhausted_but_strong_fields():
     series = {}
     shipped = []
 
-    def add(field: str, alpha_id: str, sharpe: float, occupied: bool, day: int) -> None:
+    def add(field: str, alpha_id: str, sharpe: float, occupied: bool, day: int, solo: bool = True) -> None:
+        expression = f"group_neutralize(rank(-ts_rank({field}, 250)), subindustry)"
+        if not solo:
+            expression = f"rank(ts_rank({field}, 250)) + rank(ts_rank(other_field, 250))"
         by_id[alpha_id] = {
             "id": alpha_id,
             "date_created": f"2026-01-{day:02d}",
+            "expression": expression,
             "metrics": {"sharpe": sharpe},
             "checks": [{"name": "LOW_SHARPE", "result": "FAIL"}],
         }
@@ -823,15 +836,19 @@ def test_shape_candidates_prefer_exhausted_but_strong_fields():
         else:
             series[alpha_id] = {f"2020-01-{d:02d}": float((d * 7) % 13) for d in range(1, 31)}
 
-    # Exhausted: six attempts, all inside the pool, but strong.
+    # Exhausted: six attempts, all inside the pool, but strong on its own.
     for index in range(6):
         add("strong_exhausted", f"S{index}", 2.1, True, index + 1)
     # Strong but its levers have not been exhausted.
     for index in range(6):
         add("strong_open", f"O{index}", 1.9, index < 3, index + 1)
-    # Weak: a shape cannot rescue it.
+    # Weak on its own: a shape cannot rescue it.
     for index in range(6):
         add("weak", f"W{index}", 0.4, True, index + 1)
+    # Strong only as one leg of a composite. Its standalone strength is unknown,
+    # so it must not be ranked on the composite's Sharpe.
+    for index in range(6):
+        add("composite_only", f"C{index}", 2.4, True, index + 1, solo=False)
 
     ledger = FamilyLedger(
         {
@@ -842,15 +859,25 @@ def test_shape_candidates_prefer_exhausted_but_strong_fields():
                 field_id="strong_open", alpha_ids=[f"O{i}" for i in range(6)]
             ),
             "weak": FieldState(field_id="weak", alpha_ids=[f"W{i}" for i in range(6)]),
+            "composite_only": FieldState(
+                field_id="composite_only", alpha_ids=[f"C{i}" for i in range(6)]
+            ),
             "untested": FieldState(field_id="untested", alpha_ids=[]),
         }
     )
-    rows = shape_candidate_fields({"alphas": list(by_id.values())}, ledger, series, shipped)
+    catalog = _shape_catalog(
+        "strong_exhausted", "strong_open", "weak", "composite_only", "other_field"
+    )
+    rows = shape_candidate_fields(
+        {"alphas": list(by_id.values())}, ledger, series, shipped, catalog=catalog
+    )
     fields = [row["field_id"] for row in rows]
     assert "weak" not in fields, "a field with no signal is not worth a shape"
     assert "untested" not in fields, "an untested field has no demonstrated signal"
+    assert "composite_only" not in fields, "a composite's Sharpe is not standalone strength"
     assert fields[0] == "strong_exhausted"
     assert rows[0]["tier"] == 0
+    assert rows[0]["standalone_samples"] == 6
 
 
 def test_exhaustion_window_is_five():
@@ -876,6 +903,7 @@ def test_closing_a_field_leaves_it_open_for_a_new_shape():
         by_id[alpha_id] = {
             "id": alpha_id,
             "date_created": f"2026-01-{index + 1:02d}",
+            "expression": "group_neutralize(rank(-ts_rank(f, 250)), subindustry)",
             "metrics": {"sharpe": 2.0},
             "checks": [{"name": "LOW_SHARPE", "result": "FAIL"}],
         }
@@ -884,5 +912,7 @@ def test_closing_a_field_leaves_it_open_for_a_new_shape():
     ledger = FamilyLedger(
         {"f": FieldState(field_id="f", alpha_ids=[f"A{i}" for i in range(6)], status=KILLED)}
     )
-    rows = shape_candidate_fields({"alphas": list(by_id.values())}, ledger, series, shipped)
+    rows = shape_candidate_fields(
+        {"alphas": list(by_id.values())}, ledger, series, shipped, catalog=_shape_catalog("f")
+    )
     assert [row["field_id"] for row in rows] == ["f"]

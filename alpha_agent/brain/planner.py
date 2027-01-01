@@ -19,6 +19,7 @@ from statistics import median
 from typing import Any
 
 from alpha_agent.brain import correlate, feasibility, structure
+from alpha_agent.brain.fields import load_catalog
 from alpha_agent.brain.correlate import MUTUAL_CORRELATION_LIMIT, SELF_CORRELATION_LIMIT
 from alpha_agent.brain.family_ledger import KILLED, PROMOTED, FamilyLedger
 from alpha_agent.brain.repair import Candidate, measurement_fix, probe, repair_plan
@@ -436,6 +437,13 @@ EXHAUSTION_MIN_ATTEMPTS = 5
 # gate.
 STRONG_SIGNAL_SHARPE = 1.25
 
+# Signal strength is measured on expressions where the field is the *only*
+# signal, not on its best Sharpe anywhere. A field used as one leg of a
+# composite inherits the composite's Sharpe: historical_volatility_120 has a
+# best Sharpe of 2.43 as a leg of an implied-volatility skew, and 0.01 on the
+# one occasion it was used alone.
+MIN_STANDALONE_SAMPLES = 5
+
 
 def _attempt_order(state: Any, by_id: dict[str, Any]) -> list[str]:
     return sorted(
@@ -584,6 +592,7 @@ def shape_candidate_fields(
     active: list[str],
     limit: float = SELF_CORRELATION_LIMIT,
     min_sharpe: float = STRONG_SIGNAL_SHARPE,
+    catalog: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Fields worth spending a new shape on, best first.
 
@@ -595,23 +604,39 @@ def shape_candidate_fields(
 
     Untested fields are deliberately excluded. A shape cannot rescue a field
     with no signal, and the canonical probe is the cheaper way to find that out.
+
+    Signal strength is measured only on expressions where the field is the sole
+    signal field, and a field needs enough of those to be judged at all. A field
+    that has only ever appeared inside a composite has not been tested alone, so
+    its standalone strength is unknown rather than strong.
     """
     by_id = {
         str(alpha.get("id")): alpha
         for alpha in registry.get("alphas", [])
         if isinstance(alpha, dict) and alpha.get("id")
     }
+    catalog = catalog or load_catalog()
     rows: list[dict[str, Any]] = []
     for field_id, state in ledger.fields.items():
         if not state.alpha_ids:
             continue
         status, _detail = classify_field(state, by_id, series, active, limit)
-        sharpes = [
-            _as_float(((by_id.get(alpha_id) or {}).get("metrics") or {}).get("sharpe"))
-            for alpha_id in state.alpha_ids
-        ]
-        best = max((value for value in sharpes if value is not None), default=None)
-        if best is None or best < min_sharpe:
+        standalone: list[float] = []
+        anywhere: list[float] = []
+        for alpha_id in state.alpha_ids:
+            alpha = by_id.get(alpha_id)
+            if not alpha:
+                continue
+            sharpe = _as_float((alpha.get("metrics") or {}).get("sharpe"))
+            if sharpe is None:
+                continue
+            anywhere.append(sharpe)
+            if signal_fields(str(alpha.get("expression") or ""), catalog) == [field_id]:
+                standalone.append(sharpe)
+        if len(standalone) < MIN_STANDALONE_SAMPLES:
+            continue
+        best = max(standalone)
+        if best < min_sharpe:
             continue
         tier = 0 if status in {"dead", "exhausted"} else 1 if status == "unproven" else 2
         rows.append(
@@ -619,15 +644,17 @@ def shape_candidate_fields(
                 "field_id": field_id,
                 "status": status,
                 "best_sharpe": round(best, 4),
+                "best_sharpe_anywhere": round(max(anywhere), 4) if anywhere else None,
+                "standalone_samples": len(standalone),
                 "attempts": len(state.alpha_ids),
                 "tier": tier,
                 "reason": (
-                    "signal is real and the canonical levers are exhausted, so a new "
-                    "shape is the only remaining lever"
+                    "standalone signal is real and the canonical levers are exhausted, so a "
+                    "new shape is the only remaining lever"
                     if tier == 0
-                    else "signal is real but the canonical levers are not exhausted"
+                    else "standalone signal is real but the canonical levers are not exhausted"
                     if tier == 1
-                    else "signal is real"
+                    else "standalone signal is real"
                 ),
             }
         )
