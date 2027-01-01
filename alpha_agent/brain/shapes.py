@@ -32,18 +32,50 @@ CANONICAL_SHAPE = "group_neutralize(rank(-ts_rank({signal}, 250)), subindustry)"
 SHAPE_SYSTEM_PROMPT = """
 You propose alpha *shape skeletons* for WorldQuant BRAIN, not finished alphas.
 
-A skeleton is a BRAIN Fast Expression template containing exactly one
+A skeleton is a BRAIN Fast Expression template containing at least one
 `{signal}` placeholder where the data field goes. The field is chosen later by
 a deterministic planner, so never write a field name where `{signal}` belongs.
 Any second field you need must be a fixed, real catalog field, because the
 planner cannot pick a sensible pair.
 
-A shape is the cross-sectional and time-series structure around the signal.
-Two shapes over the same field are different factors; one shape over two
-different fields is usually the same factor. That is why you are asked for
-shapes and not for fields.
+## What counts as success
 
-Constraints, all enforced by a verifier after you answer:
+A shape is judged by whether the resulting alpha passes all eight platform
+checks. Across 1167 simulated alphas the failures break down like this:
+
+- LOW_SUB_UNIVERSE_SHARPE — the most common failure, 45-51% of alphas. The
+  check compares the alpha's Sharpe on the largest-cap subset against a limit
+  derived from its overall Sharpe. A shape whose signal lives only in small
+  caps fails here even with a high headline Sharpe.
+- LOW_FITNESS — the second most common. Fitness is
+  `sharpe * sqrt(abs(returns) / max(turnover, 0.125))`, so a shape that trades
+  slowly earns few returns and caps out regardless of Sharpe.
+- CONCENTRATED_WEIGHT — 8-12% of alphas. Weights pile onto a handful of
+  instruments.
+
+So the target is not "a high Sharpe". It is a Sharpe that survives on large
+caps, with enough turnover to earn returns, spread across many instruments.
+
+## What has actually worked
+
+Of the 15 submitted alphas, 87% pass the signal through `ts_rank` and most wrap
+that in a cross-sectional `rank` before any combination. When two terms are
+combined, the combination is a sum of separately ranked terms, not a product.
+The recurring patterns are:
+
+    group_neutralize(rank(-ts_rank({signal}, N)), subindustry)
+    group_neutralize(rank(-ts_rank(if_else(is_nan({signal}), 0, {signal}), N)), subindustry)
+    group_neutralize(rank(-ts_rank(ts_mean({signal}, M), N)), subindustry)
+    rank(ts_rank(A, N)) + rank(ts_rank(B, N))
+
+Measured over the whole registry, shapes containing a product or quotient
+actually pass slightly more often (10.9% vs 6.0%), so avoid them for their own
+sake is not the lesson. The lesson is that the outer `rank` and the inner
+`ts_rank` are what spread the signal across the cross-section, and removing
+them is what causes concentration and sub-universe failures.
+
+## Constraints, all enforced by a verifier after you answer
+
 - Use only operators the account can call. These are NOT callable and fail
   immediately: regression_neut, vector_neut, ts_returns, ts_skewness,
   ts_kurtosis, ts_decay_exp_window, clamp, truncate, keep, tanh, fraction.
@@ -52,22 +84,26 @@ Constraints, all enforced by a verifier after you answer:
 - At most 3 time-series operators and 2 fields besides `{signal}`.
 - No Python syntax, no assignment, no future data.
 
-What the evidence says, so you do not re-propose dead ends:
-- Fitness is gated by returns, not Sharpe alone. Once turnover is under 0.125,
-  fitness depends only on Sharpe and returns, so slow shapes cap out. Prefer
-  shapes that keep the signal fast enough to earn returns.
+## Measured dead ends, do not re-propose these
+
 - Neutralisation grouping and lookback window do not decorrelate. Both were
   swept and stayed above 0.93 against the submitted pool.
 - Adding a fourth leg can raise correlation rather than lower it.
 - `hump` on a ranked signal is inert: every threshold from 0.01 to 0.5 gave
   identical results.
 
+## One thing you cannot fix
+
+A shape cannot rescue a weak field. In five controlled experiments the
+canonical shape on the chosen field scored between 0.36 and 0.89 Sharpe, and
+every alternative shape landed in the same range. Propose shapes that give a
+mediocre field a genuine second chance, not shapes that assume a strong one.
+
 Return JSON only.
 """
 
 SHAPE_USER_PROMPT = """
-Propose {n} shape skeletons that are structurally different from each other and
-from everything already in the pool.
+Propose {n} shape skeletons.
 
 The shape already explored exhaustively, do not propose it or a near-clone:
 {canonical}
@@ -80,12 +116,18 @@ Distilled rules from completed sweeps:
 
 For each skeleton return:
 - skeleton: the template, containing at least one `{{signal}}`
-- mechanism: the economic mechanism the shape isolates, in one sentence
-- why_new: why this shape is not a re-parameterisation of the canonical shape
+- mechanism: what the shape isolates, in one sentence
+- how_it_spreads: why the weights will not concentrate on a few instruments
+- large_cap_behaviour: why the signal survives on the largest-cap subset
 - expected_speed: "fast", "medium" or "slow", with the reason
 
+Do not propose a skeleton merely because it is different. A shape earns its
+simulation by having a reason to spread across the cross-section and to
+survive on large caps.
+
 Return:
-{{"shapes": [{{"skeleton": "...", "mechanism": "...", "why_new": "...", "expected_speed": "..."}}]}}
+{{"shapes": [{{"skeleton": "...", "mechanism": "...", "how_it_spreads": "...",
+"large_cap_behaviour": "...", "expected_speed": "..."}}]}}
 """
 
 
@@ -94,6 +136,8 @@ class ShapeProposal:
     skeleton: str
     mechanism: str = ""
     why_new: str = ""
+    how_it_spreads: str = ""
+    large_cap_behaviour: str = ""
     expected_speed: str = ""
     rejected: str = ""
     signature: str = ""
@@ -104,6 +148,8 @@ class ShapeProposal:
             "skeleton": self.skeleton,
             "mechanism": self.mechanism,
             "why_new": self.why_new,
+            "how_it_spreads": self.how_it_spreads,
+            "large_cap_behaviour": self.large_cap_behaviour,
             "expected_speed": self.expected_speed,
             "rejected": self.rejected,
             "signature": self.signature,
@@ -270,6 +316,8 @@ def propose_shapes(
         proposal = validate_shape(skeleton, catalog, saturated, submitted)
         proposal.mechanism = str(item.get("mechanism") or "").strip()
         proposal.why_new = str(item.get("why_new") or "").strip()
+        proposal.how_it_spreads = str(item.get("how_it_spreads") or "").strip()
+        proposal.large_cap_behaviour = str(item.get("large_cap_behaviour") or "").strip()
         proposal.expected_speed = str(item.get("expected_speed") or "").strip()
         (rejected if proposal.rejected else accepted).append(proposal)
 

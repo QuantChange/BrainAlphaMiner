@@ -664,3 +664,44 @@ def test_unproven_fields_are_reported_separately():
     )
     ledger = FamilyLedger({"f": FieldState(field_id="f", alpha_ids=["weak"])})
     assert unproven_fields(registry, ledger, series, ["shipped"]) == {"f"}
+
+
+def test_shape_prompt_states_the_real_objective():
+    # The old prompt rewarded novelty ("why_new") and never said what success
+    # means, so the model optimised for being different rather than for passing
+    # the checks that actually gate submission.
+    from alpha_agent.brain.shapes import SHAPE_SYSTEM_PROMPT, SHAPE_USER_PROMPT
+
+    assert "LOW_SUB_UNIVERSE_SHARPE" in SHAPE_SYSTEM_PROMPT
+    assert "CONCENTRATED_WEIGHT" in SHAPE_SYSTEM_PROMPT
+    assert "how_it_spreads" in SHAPE_USER_PROMPT
+    assert "large_cap_behaviour" in SHAPE_USER_PROMPT
+    # Novelty for its own sake is explicitly discouraged.
+    assert "merely because it is different" in SHAPE_USER_PROMPT
+
+
+def test_shape_prompt_does_not_claim_shapes_always_decorrelate():
+    # Five controlled experiments contradicted the old claim that two shapes
+    # over one field are necessarily different factors: on a weak field every
+    # shape landed in the same range.
+    from alpha_agent.brain.shapes import SHAPE_SYSTEM_PROMPT
+
+    assert "cannot rescue a weak field" in SHAPE_SYSTEM_PROMPT
+
+
+def test_shape_prompt_keeps_the_measured_dead_ends():
+    from alpha_agent.brain.shapes import SHAPE_SYSTEM_PROMPT
+
+    for dead_end in ("hump", "Neutralisation grouping", "fourth leg"):
+        assert dead_end in SHAPE_SYSTEM_PROMPT
+
+
+def test_shape_proposal_carries_the_new_fields():
+    from alpha_agent.brain.shapes import ShapeProposal
+
+    proposal = ShapeProposal(skeleton="rank({signal})")
+    proposal.how_it_spreads = "outer rank spreads weights"
+    proposal.large_cap_behaviour = "ts_rank is defined on any cap"
+    payload = proposal.to_dict()
+    assert payload["how_it_spreads"] == "outer rank spreads weights"
+    assert payload["large_cap_behaviour"] == "ts_rank is defined on any cap"
