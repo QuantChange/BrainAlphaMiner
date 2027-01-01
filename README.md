@@ -1294,7 +1294,7 @@ python -m alpha_agent.cli brain-feedback --alpha-id 0mGZrdJ1 --decision reject \
 │       ├── store.py              # registry 读写 + 浏览器导出摄入
 │       └── dashboard.py          # BRAIN 单因子看板
 │
-├── tests/                        # 23 个测试文件，140 个用例
+├── tests/                        # 23 个测试文件，151 个用例
 ├── .github/workflows/pytest.yml  # CI：Python 3.11 / 3.12 / 3.13
 ├── requirements.txt
 ├── LICENSE                       # MIT
@@ -2416,21 +2416,38 @@ python -m alpha_agent.cli brain-import --export artifacts/brain/browser_export.j
 
 典型节奏：28 个作业一轮约 13 分钟（BRAIN 并发上限 3）。每轮结束后结论写回家族账本，循环跑得越久，预算越集中在还有空间的家族上。
 
-#### 字段的三档分类
+#### 字段的四档分类
 
-规划器不会因为一个字段的**最优**尝试被已提交池占用就把整个字段判死——那太粗。`classify_field()` 按字段全部尝试的情况分三档：
+规划器不会因为一个字段的**最优**尝试被已提交池占用就把整个字段判死——那太粗。`classify_field()` 按字段全部尝试的情况分四档：
 
 | 状态 | 判据 | 处理 |
 |---|---|---|
-| `dead` | 每一次尝试都已被已提交池占用 | 判死，不再探测 |
+| `dead` | 每一次尝试都已被已提交池占用 | 关闭规范杠杆 |
+| `exhausted` | 最近 5 次尝试全部落进池内 | 关闭规范杠杆 |
 | `unproven` | 存在与池不相关的尝试，但它们都没通过检查 | 保留，**降权**到未测字段之下 |
 | `viable` | 存在与池不相关且通过全部检查的尝试 | 正常优先级 |
 
-只有 `dead` 会被关闭。在当前注册表上这让判死率从 59% 降到 40%，重新开放 37 个字段——其中几个当轮就产出了只差 fitness 的近失候选。
+只有 `dead` 和 `exhausted` 会被关闭。在当前注册表上这让判死率从 59% 降到 40%，重新开放 37 个字段——其中几个当轮就产出了只差 fitness 的近失候选。
 
-`unproven` 字段**不会用规范形状重探**（那个形状已经失败过），而是留给形状提议配对：未测字段优先，没有未测字段时才轮到它们。
+`exhausted` 的窗口是 5 而不是 8：实测 2108 次触发，窗口 5 的预测可靠度 98.0%，窗口 8 是 98.5%——更早关闭，代价可忽略。
 
 判死结论**每轮重新推导**，不是永久固化：池在变，标准也可能变，所以一个字段可以从 killed 回到 probed。
+
+#### 饱和是（字段, 杠杆类）的属性，不是字段的属性
+
+这是最容易搞错的一点。窗口、decay、平滑、NaN 填充、分组是一类杠杆；LLM 提的形状骨架是**另一类**。一个字段对规范杠杆饱和，不等于它对新形状也饱和——而后者恰恰是新形状最有价值的地方：信号真实存在，而便宜的杠杆已经逃不出池子。
+
+所以 `shape_candidate_fields()` 按这个顺序挑形状的配对字段：
+
+| 优先级 | 条件 |
+|---|---|
+| tier 0 | 规范杠杆已耗尽，**且**历史最优 Sharpe ≥ 1.25 |
+| tier 1 | 信号强但规范杠杆未耗尽 |
+| tier 2 | 其它有信号的字段 |
+
+**未测字段被排除**。形状救不了没有信号的字段，而规范探测是更便宜的探路方式——早期八轮实验把形状配在未测字段上，对照组 Sharpe 落在 −0.48 到 0.89 之间，那里任何形状都到不了 Sharpe 门槛。
+
+在当前注册表上有 78 个字段合格，其中 60 个是 tier 0。
 
 #### 10.21.3 七个模块的分工
 
@@ -2746,7 +2763,7 @@ async () => {
 
 ```bash
 python -m pytest -q
-# 140 passed
+# 151 passed
 ```
 
 23 个测试文件，约 5 秒跑完。**不依赖 `artifacts/`** —— 全部用 `tmp_path` 夹具，所以干净克隆（无 `artifacts/`、无 `data/`）下也能全绿。
@@ -2755,7 +2772,7 @@ python -m pytest -q
 |---|---|
 | 存储与哈希 | `test_brain_store.py`、`test_brain_hashing.py`、`test_brain_lineage.py`、`test_brain_ledger.py` |
 | 校验与字段 | `test_brain_verifier.py`、`test_brain_fields.py`、`test_brain_operators.py`（若存在） |
-| 自主层 | `test_brain_autonomy.py`（fitness 公式复现、两阶段判定、杠杆顺序、形状骨架校验、相关性闸门、账本持久化、作业 decay 保留） |
+| 自主层 | `test_brain_autonomy.py`（fitness 公式复现、两阶段判定、杠杆顺序、形状骨架校验、形状候选优先级、相关性闸门、账本持久化、作业 decay 保留） |
 | 评估 | `test_brain_statistics.py`、`test_brain_stress_pool.py`、`test_brain_failures.py`、`test_brain_robustness.py`、`test_brain_evidence.py` |
 | 分配器 | `test_brain_allocator_feedback.py`（标准化有效性、常量特征剔除、小样本拒绝、特征缓存、排序方向、摘要报告、前向验证基准） |
 | 生成 | `test_brain_mutation.py`、`test_brain_scan.py`、`test_brain_iteration.py`、`test_brain_agent.py`、`test_brain_allocator_feedback.py` |

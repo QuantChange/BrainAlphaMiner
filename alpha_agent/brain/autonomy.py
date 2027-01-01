@@ -148,39 +148,27 @@ def _shape_jobs(
             "report": {"error": f"{type(error).__name__}: {error}", "n_accepted": 0},
         }
 
-    # An untested field is preferred, but a field whose canonical shape already
-    # failed is a better use of a *new* shape than repeating a shape that has
-    # already been tried on it. So untested fields come first, then unproven
-    # ones — never a field the pool has fully covered.
-    tried = {state.field_id for state in ledger.fields.values()}
-    occupied = planner.occupied_categories(registry, catalog)
-    pool = [
-        entry
-        for entry in planner.candidate_fields(catalog, ledger, min_coverage, None, occupied)
-    ]
-    untested = [entry for entry in pool if str(entry["id"]) not in tried]
-    unproven_names = planner.unproven_fields(
-        registry,
-        ledger,
-        series_from_registry(registry),
-        submitted_ids(registry),
-    )
-    unproven = [
-        entry
-        for entry in pool
-        if str(entry["id"]) in tried and str(entry["id"]) in unproven_names
-    ]
-    candidates = untested or unproven
-    if not candidates:
+    # The canonical levers and a proposed skeleton are different levers, so a
+    # field closed for one is still open for the other. The best target is a
+    # field that has shown real signal and whose canonical levers are exhausted:
+    # there is something to find, and the cheap levers already failed to escape
+    # the pool. Untested fields are excluded because a shape cannot rescue a
+    # field with no signal.
+    series = series_from_registry(registry)
+    active = submitted_ids(registry)
+    ranked = planner.shape_candidate_fields(registry, ledger, series, active)
+    if not ranked:
         return {
             "jobs": [],
             "report": {
                 "n_accepted": len(accepted),
-                "error": "no untested or unproven field left to pair the shapes with",
+                "error": "no field with demonstrated signal left to pair the shapes with",
             },
         }
-    signal = str(candidates[0]["id"])
-    signal_origin = "untested" if untested else "unproven"
+    chosen = ranked[0]
+    signal = str(chosen["field_id"])
+    signal_origin = f"{chosen['status']} tier {chosen['tier']}"
+    signal_detail = chosen
 
     jobs: list[dict[str, Any]] = []
     # Control: the canonical shape on the same field. Without it a shape result
@@ -226,9 +214,15 @@ def _shape_jobs(
                     "variant": "llm_shape",
                     "skeleton": proposal.skeleton,
                     "mechanism": proposal.mechanism,
-                    "why_new": proposal.why_new,
+                    "how_it_spreads": proposal.how_it_spreads,
+                    "large_cap_behaviour": proposal.large_cap_behaviour,
                     "expected_speed": proposal.expected_speed,
                     "signature": proposal.signature,
+                    # A proposal can pass a signature check only because the
+                    # signature's measured independence is high; record both so
+                    # the decision can be audited after the fact.
+                    "signature_independence": proposal.signature_independence,
+                    "relaxed": proposal.relaxed,
                 },
             }
         )
@@ -238,8 +232,9 @@ def _shape_jobs(
         "report": {
             "signal": signal,
             "signal_origin": signal_origin,
-            "n_untested_available": len(untested),
-            "n_unproven_available": len(unproven),
+            "signal_detail": signal_detail,
+            "n_candidates_available": len(ranked),
+            "n_tier0_available": sum(1 for row in ranked if row["tier"] == 0),
             "n_accepted": len(accepted),
             "n_jobs": len(jobs),
             "accepted": [proposal.to_dict() for proposal in accepted],
