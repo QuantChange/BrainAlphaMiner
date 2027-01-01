@@ -140,6 +140,7 @@ def _shape_jobs(
             distilled_rules=memory.get("distilled_rules") or [],
             registry=registry,
             catalog=catalog,
+            series=series_from_registry(registry),
         )
     except Exception as error:  # noqa: BLE001 - the mechanical plan still stands
         return {
@@ -151,8 +152,6 @@ def _shape_jobs(
     # failed is a better use of a *new* shape than repeating a shape that has
     # already been tried on it. So untested fields come first, then unproven
     # ones — never a field the pool has fully covered.
-    from alpha_agent.brain.correlate import series_from_registry, submitted_ids
-
     tried = {state.field_id for state in ledger.fields.values()}
     occupied = planner.occupied_categories(registry, catalog)
     pool = [

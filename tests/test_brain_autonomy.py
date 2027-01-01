@@ -705,3 +705,96 @@ def test_shape_proposal_carries_the_new_fields():
     payload = proposal.to_dict()
     assert payload["how_it_spreads"] == "outer rank spreads weights"
     assert payload["large_cap_behaviour"] == "ts_rank is defined on any cap"
+
+
+def test_signature_independence_measured_from_the_registry():
+    from alpha_agent.brain.shapes import signature_independence
+
+    registry = {"alphas": []}
+    series = {}
+    for index in range(8):
+        alpha_id = f"A{index}"
+        registry["alphas"].append(
+            {
+                "id": alpha_id,
+                "expression": f"group_neutralize(rank(-ts_rank(close, {100 + index})), subindustry)",
+            }
+        )
+        # Every alpha moves independently of the others.
+        series[alpha_id] = {
+            f"2020-01-{day:02d}": float((day * (index + 3)) % 17) for day in range(1, 31)
+        }
+    catalog = {"fields": [{"id": "close", "semantic_tags": ["price"]}]}
+    rates = signature_independence(registry, series, catalog, sample=8)
+    assert rates
+    assert max(rates.values()) > 0.5
+
+
+def test_diverse_signature_survives_the_submitted_check():
+    # A submitted alpha sharing the signature is not evidence of correlation
+    # when the signature's measured within-group pairs are mostly independent.
+    from alpha_agent.brain.shapes import validate_shape
+
+    catalog = {
+        "fields": [
+            {"id": "close", "type": "MATRIX", "usable_matrix": True, "coverage": 1.0},
+            {"id": "volume", "type": "MATRIX", "usable_matrix": True, "coverage": 1.0},
+        ]
+    }
+    # Not the canonical shape, so the canonical guard does not fire first.
+    skeleton = "group_neutralize(rank(ts_rank({signal}, 20)) + rank(ts_rank({signal}, 120)), subindustry)"
+    proposal = validate_shape(
+        skeleton,
+        catalog,
+        saturated=set(),
+        submitted={"group=subindustry|nanfill=0|multi=0|xf=trend"},
+        independence={"group=subindustry|nanfill=0|multi=0|xf=trend": 0.8},
+    )
+    assert proposal.rejected == ""
+    assert proposal.relaxed == "submitted"
+    assert proposal.signature_independence == 0.8
+
+
+def test_occupied_signature_is_still_rejected():
+    from alpha_agent.brain.shapes import validate_shape
+
+    catalog = {
+        "fields": [
+            {"id": "close", "type": "MATRIX", "usable_matrix": True, "coverage": 1.0},
+        ]
+    }
+    skeleton = "group_neutralize(rank(ts_rank({signal}, 20)) + rank(ts_rank({signal}, 120)), subindustry)"
+    proposal = validate_shape(
+        skeleton,
+        catalog,
+        saturated=set(),
+        submitted={"group=subindustry|nanfill=0|multi=0|xf=trend"},
+        independence={"group=subindustry|nanfill=0|multi=0|xf=trend": 0.05},
+    )
+    assert proposal.rejected
+    assert "submitted pool" in proposal.rejected
+
+
+def test_exhausted_field_is_closed():
+    from alpha_agent.brain.family_ledger import FieldState
+    from alpha_agent.brain.planner import classify_field
+
+    by_id = {}
+    series = {}
+    for index in range(10):
+        alpha_id = f"A{index}"
+        by_id[alpha_id] = {
+            "id": alpha_id,
+            "date_created": f"2026-01-{index + 1:02d}",
+            "metrics": {"sharpe": 1.2},
+            "checks": [{"name": "LOW_SHARPE", "result": "FAIL"}],
+        }
+        # All recent attempts sit inside the pool.
+        series[alpha_id] = {f"2020-01-{day:02d}": float(day) for day in range(1, 31)}
+    # One older attempt is independent, so the field is not simply dead.
+    series["A0"] = {f"2020-01-{day:02d}": float((day * 7) % 13) for day in range(1, 31)}
+    shipped = {f"A{index}" for index in range(2, 10)}
+    state = FieldState(field_id="f", alpha_ids=[f"A{index}" for index in range(10)])
+    status, detail = classify_field(state, by_id, series, sorted(shipped), 0.70)
+    assert status == "exhausted"
+    assert detail["recent_occupied"] == detail["recent_window"]

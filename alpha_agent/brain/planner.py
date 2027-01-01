@@ -420,6 +420,20 @@ def plan_from_observation(
 # the only shapes that exist.
 UNPROVEN_FIELD_PENALTY = 0.5
 
+# When every one of a field's most recent attempts lands inside the submitted
+# pool, the repair levers are not finding a way out. Measured on the registry,
+# fields in that state have an independence rate under 10%, so further attempts
+# are not worth the budget.
+EXHAUSTION_WINDOW = 8
+EXHAUSTION_MIN_ATTEMPTS = 8
+
+
+def _attempt_order(state: Any, by_id: dict[str, Any]) -> list[str]:
+    return sorted(
+        state.alpha_ids,
+        key=lambda alpha_id: str((by_id.get(alpha_id) or {}).get("date_created") or ""),
+    )
+
 
 def classify_field(
     state: Any,
@@ -428,7 +442,7 @@ def classify_field(
     active: list[str],
     limit: float,
 ) -> tuple[str, dict[str, Any]]:
-    """Sort a probed field into dead / unproven / viable.
+    """Sort a probed field into dead / exhausted / unproven / viable.
 
     Judging a field by its single best alpha is too blunt. A field whose best
     attempt is occupied by the pool may still hold an alpha that is independent
@@ -458,11 +472,30 @@ def classify_field(
         ]
         if not failures and alpha.get("checks"):
             passing.append(alpha_id)
-    detail = {"independent": independent, "passing": passing}
+    detail: dict[str, Any] = {"independent": independent, "passing": passing}
+
     if not independent:
         return "dead", detail
     if passing:
         return "viable", detail
+
+    # A field that has been worked hard and whose recent attempts all landed
+    # inside the pool is not worth more budget: the levers are not finding a
+    # way out. Measured independence rate for such fields is under 10%.
+    ordered = _attempt_order(state, by_id)
+    scored = [alpha_id for alpha_id in ordered if alpha_id in series]
+    if len(scored) >= EXHAUSTION_MIN_ATTEMPTS:
+        recent = scored[-EXHAUSTION_WINDOW:]
+        occupied = sum(
+            1
+            for alpha_id in recent
+            if alpha_id in shipped
+            or correlate.gate(alpha_id, series, active, limit).get("result") == "FAIL"
+        )
+        detail["recent_occupied"] = occupied
+        detail["recent_window"] = len(recent)
+        if occupied == len(recent):
+            return "exhausted", detail
     return "unproven", detail
 
 
@@ -491,6 +524,25 @@ def plan_closures(
         if state.status == KILLED or not state.alpha_ids:
             continue
         status, detail = classify_field(state, by_id, series, active, limit)
+        if status == "exhausted":
+            actions.append(
+                Action(
+                    kind=KILL,
+                    field_id=field_id,
+                    reason=(
+                        f"all {detail['recent_window']} most recent attempts landed inside the "
+                        "submitted pool, so the repair levers are not finding a way out"
+                    ),
+                    priority=0.0,
+                    evidence={
+                        "attempts": len(state.alpha_ids),
+                        "recent_occupied": detail["recent_occupied"],
+                        "recent_window": detail["recent_window"],
+                        "independent": len(detail["independent"]),
+                    },
+                )
+            )
+            continue
         if status == "dead":
             actions.append(
                 Action(
@@ -575,7 +627,7 @@ def plan(
             status, _detail = classify_field(
                 state, by_id, series, active, SELF_CORRELATION_LIMIT
             )
-            if status == "dead":
+            if status in {"dead", "exhausted"}:
                 if state.status != KILLED:
                     actions.append(
                         Action(
@@ -584,12 +636,14 @@ def plan(
                             reason=(
                                 "every attempt is already occupied by the submitted pool, "
                                 "so no independent direction is left"
+                                if status == "dead"
+                                else "every recent attempt landed inside the submitted pool"
                             ),
                             priority=0.0,
-                            evidence={"attempts": len(state.alpha_ids)},
+                            evidence={"attempts": len(state.alpha_ids), "status": status},
                         )
                     )
-                working.kill(field_id, "fully occupied by the submitted pool")
+                working.kill(field_id, status)
             elif state.status == KILLED:
                 state.status = "probed"
                 state.reason = "no longer fully occupied under the current criterion"

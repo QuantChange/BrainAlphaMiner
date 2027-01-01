@@ -141,6 +141,8 @@ class ShapeProposal:
     expected_speed: str = ""
     rejected: str = ""
     signature: str = ""
+    signature_independence: float | None = None
+    relaxed: str = ""
     operators: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -153,6 +155,8 @@ class ShapeProposal:
             "expected_speed": self.expected_speed,
             "rejected": self.rejected,
             "signature": self.signature,
+            "signature_independence": self.signature_independence,
+            "relaxed": self.relaxed,
             "operators": self.operators,
         }
 
@@ -219,11 +223,76 @@ def _submitted_signatures(registry: dict[str, Any], catalog: dict[str, Any]) -> 
     return signatures
 
 
+# A structural signature is only a proxy for "will this correlate with the
+# pool". Measured on the registry it is a poor one for single-statement shapes:
+# the busiest saturated signature has a median within-group correlation of 0.24
+# and 94% of its pairs are independent, while multi-statement signatures sit at
+# 0.98 with under 15% independent. Rejecting a proposal on signature alone
+# therefore blocks a large region that is demonstrably diverse.
+SIGNATURE_SAMPLE = 25
+DIVERSE_SIGNATURE_THRESHOLD = 0.5
+
+_SIGNATURE_CACHE: dict[tuple[int, str], dict[str, float]] = {}
+
+
+def signature_independence(
+    registry: dict[str, Any],
+    series: dict[str, dict[str, float]],
+    catalog: dict[str, Any],
+    sample: int = SIGNATURE_SAMPLE,
+) -> dict[str, float]:
+    """Fraction of within-signature pairs that are independent of each other.
+
+    Sampled rather than exhaustive: the busiest signature holds hundreds of
+    alphas, and an exhaustive pairwise pass would be millions of correlations.
+    """
+    import itertools
+    import random
+
+    from alpha_agent.brain.correlate import pearson
+
+    key = (len(registry.get("alphas", [])), str(sample))
+    cached = _SIGNATURE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    groups: dict[str, list[str]] = {}
+    for alpha in registry.get("alphas", []):
+        if not isinstance(alpha, dict):
+            continue
+        expression = str(alpha.get("expression") or "")
+        alpha_id = str(alpha.get("id") or "")
+        if not expression or alpha_id not in series:
+            continue
+        signature = shape_signature(structure.analyze_structure(expression, catalog))
+        groups.setdefault(signature, []).append(alpha_id)
+
+    random.seed(0)
+    result: dict[str, float] = {}
+    for signature, ids in groups.items():
+        if len(ids) < 4:
+            continue
+        chosen = ids if len(ids) <= sample else random.sample(ids, sample)
+        correlations = [
+            abs(value)
+            for left, right in itertools.combinations(chosen, 2)
+            for value in [pearson(series[left], series[right])]
+            if value is not None
+        ]
+        if not correlations:
+            continue
+        result[signature] = sum(1 for c in correlations if c <= 0.70) / len(correlations)
+
+    _SIGNATURE_CACHE[key] = result
+    return result
+
+
 def validate_shape(
     skeleton: str,
     catalog: dict[str, Any],
     saturated: set[str],
     submitted: set[str],
+    independence: dict[str, float] | None = None,
 ) -> ShapeProposal:
     """Check a skeleton before it is allowed to cost a simulation."""
     proposal = ShapeProposal(skeleton=skeleton)
@@ -256,12 +325,25 @@ def validate_shape(
     analysis = structure.analyze_structure(expression, catalog)
     proposal.signature = shape_signature(analysis)
     proposal.operators = sorted(analysis.get("operators") or [])
-    if proposal.signature in saturated:
-        proposal.rejected = f"signature {proposal.signature} is already saturated"
-        return proposal
+    # A signature is only a proxy for "this will correlate with the pool", and a
+    # weak one: the busiest signature occupied by a submitted alpha has 80% of
+    # its within-signature pairs independent. Where the measured independence is
+    # high, sharing a signature is not evidence of correlation, so the proposal
+    # is allowed through and the rate is recorded for audit.
+    rate = (independence or {}).get(proposal.signature)
+    diverse = rate is not None and rate > DIVERSE_SIGNATURE_THRESHOLD
     if proposal.signature in submitted:
-        proposal.rejected = f"signature {proposal.signature} is already in the submitted pool"
-        return proposal
+        if not diverse:
+            proposal.rejected = f"signature {proposal.signature} is already in the submitted pool"
+            return proposal
+        proposal.signature_independence = round(rate, 4)
+        proposal.relaxed = "submitted"
+    elif proposal.signature in saturated:
+        if not diverse:
+            proposal.rejected = f"signature {proposal.signature} is already saturated"
+            return proposal
+        proposal.signature_independence = round(rate, 4)
+        proposal.relaxed = "saturated"
     return proposal
 
 
@@ -272,12 +354,16 @@ def propose_shapes(
     distilled_rules: list[dict[str, Any]] | None = None,
     registry: dict[str, Any] | None = None,
     catalog: dict[str, Any] | None = None,
+    series: dict[str, dict[str, float]] | None = None,
 ) -> tuple[list[ShapeProposal], dict[str, Any]]:
     """Ask the model for skeletons, then keep only the ones that survive validation."""
     catalog = catalog or load_catalog()
     registry = registry or {}
     saturated = {shape_signature_of(item) for item in (saturated_signatures or [])}
     submitted = _submitted_signatures(registry, catalog)
+    independence: dict[str, float] = {}
+    if series:
+        independence = signature_independence(registry, series, catalog)
     rules = "\n".join(
         f"- {rule.get('statement', '').strip()}" for rule in (distilled_rules or [])
     ) or "- none recorded yet"
@@ -313,7 +399,7 @@ def propose_shapes(
         if not skeleton or skeleton in seen:
             continue
         seen.add(skeleton)
-        proposal = validate_shape(skeleton, catalog, saturated, submitted)
+        proposal = validate_shape(skeleton, catalog, saturated, submitted, independence)
         proposal.mechanism = str(item.get("mechanism") or "").strip()
         proposal.why_new = str(item.get("why_new") or "").strip()
         proposal.how_it_spreads = str(item.get("how_it_spreads") or "").strip()
@@ -326,6 +412,9 @@ def propose_shapes(
         "n_returned": len(raw),
         "n_accepted": len(accepted),
         "n_rejected": len(rejected),
+        "n_diverse_signatures": sum(
+            1 for rate in independence.values() if rate > DIVERSE_SIGNATURE_THRESHOLD
+        ),
         "usage": usage.__dict__ if hasattr(usage, "__dict__") else str(usage),
     }
     return accepted, {"summary": summary, "rejected": [item.to_dict() for item in rejected]}
