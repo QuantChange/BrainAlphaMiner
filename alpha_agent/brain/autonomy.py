@@ -34,7 +34,7 @@ def _shape_label(expression: str, alpha: dict[str, Any]) -> str | None:
 
 
 def run_autonomy(
-    max_probes: int = 8,
+    max_probes: int = 4,
     max_jobs: int = 24,
     min_coverage: float = 0.6,
     output: Path | None = None,

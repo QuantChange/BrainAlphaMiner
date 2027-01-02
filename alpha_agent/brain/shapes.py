@@ -58,6 +58,13 @@ So the target is not "a high Sharpe" alone. It is a Sharpe that survives on
 large caps, with enough turnover to earn returns, spread across many
 instruments.
 
+## What is blocking submission right now
+
+<<BOTTLENECK>>
+
+A proposal that does not address this is unlikely to be submittable however
+good its other metrics are.
+
 ## What has actually worked
 
 Of the <<N_SUBMITTED>> submitted alphas, <<TS_RANK_SHARE>> pass the signal
@@ -521,6 +528,29 @@ def _format_metric(value: float | None, spec: str) -> str:
     return "n/a" if value is None else format(value, spec)
 
 
+def _check_entry(alpha: dict[str, Any], name: str) -> dict[str, Any] | None:
+    for check in alpha.get("checks") or []:
+        if str(check.get("name")) == name:
+            return check
+    return None
+
+
+def _check_value_text(alpha: dict[str, Any], name: str, label: str) -> str:
+    """A check's measured value against its limit, or nothing when unmeasured."""
+    check = _check_entry(alpha, name)
+    if not check or check.get("value") is None:
+        return ""
+    try:
+        value = float(check["value"])
+    except (TypeError, ValueError):
+        return ""
+    try:
+        limit = float(check["limit"])
+    except (KeyError, TypeError, ValueError):
+        return f"{label} {value:.4f}"
+    return f"{label} {value:.4f}/{limit:.2f}"
+
+
 def render_history(registry: dict[str, Any]) -> str:
     """Every alpha that produced a result, oldest first.
 
@@ -536,6 +566,7 @@ def render_history(registry: dict[str, Any]) -> str:
     lines: list[str] = []
     for alpha in rows:
         expression = " ".join(str(alpha["expression"]).split())
+        marker = " [SUBMITTED]" if str(alpha.get("status") or "").upper() == "ACTIVE" else ""
         sharpe = _registry_metric(alpha, "sharpe")
         if sharpe is None:
             outcome = "no result"
@@ -545,14 +576,152 @@ def render_history(registry: dict[str, Any]) -> str:
                 if alpha.get("checks_pass_all")
                 else "FAIL " + (",".join(_failed_checks(alpha)) or "unrecorded")
             )
+            # The measured self-correlation is what tells a near miss from a dead
+            # end, and without it the pool is invisible: the submitted alphas
+            # would read as ordinary passing rows.
+            self_corr = _check_value_text(alpha, "SELF_CORRELATION", "selfcorr")
             outcome = (
                 f"sharpe {_format_metric(sharpe, '.2f')} "
                 f"fitness {_format_metric(_registry_metric(alpha, 'fitness'), '.2f')} "
-                f"turnover {_format_metric(_registry_metric(alpha, 'turnover'), '.3f')} "
-                f"| {verdict}"
+                f"turnover {_format_metric(_registry_metric(alpha, 'turnover'), '.3f')}"
+                + (f" | {self_corr}" if self_corr else "")
+                + f" | {verdict}"
             )
-        lines.append(f"{alpha.get('id')} | {expression} | {outcome}")
+        lines.append(f"{alpha.get('id')}{marker} | {expression} | {outcome}")
     return "\n".join(lines) or "- nothing has been simulated yet"
+
+
+def _pending_checks(alpha: dict[str, Any]) -> list[str]:
+    return [
+        str(check.get("name"))
+        for check in (alpha.get("checks") or [])
+        if str(check.get("result", "")).upper() == "PENDING" and check.get("name")
+    ]
+
+
+def _check_gap(alpha: dict[str, Any], name: str) -> float:
+    """Distance from a check's limit, so the closest attempts sort first."""
+    check = _check_entry(alpha, name)
+    if not check:
+        return float("inf")
+    try:
+        return abs(float(check["value"]) - float(check["limit"]))
+    except (KeyError, TypeError, ValueError):
+        return float("inf")
+
+
+def bottleneck_report(registry: dict[str, Any], examples: int = 5) -> dict[str, Any]:
+    """Which check blocks candidates that have reached the last gate.
+
+    A candidate only counts once every one of its checks has been evaluated. The
+    platform leaves a check pending when an earlier one already failed, so an
+    alpha with a pending check never arrived at the final gate and cannot say
+    which gate stopped it. Counting those anyway would name the wrong gate: every
+    alpha that fails an early check looks like it was blocked only by that check.
+
+    Among fully evaluated alphas the bottleneck is the check that is the sole
+    failure. Nothing here names a check, so the answer moves by itself when the
+    pool or the platform changes.
+    """
+    single: Counter[str] = Counter()
+    blocked: dict[str, list[dict[str, Any]]] = {}
+    n_evaluated = 0
+    n_unresolved = 0
+    for alpha in registry.get("alphas", []):
+        if not isinstance(alpha, dict) or not str(alpha.get("expression") or "").strip():
+            continue
+        if _pending_checks(alpha):
+            n_unresolved += 1
+            continue
+        n_evaluated += 1
+        failures = _failed_checks(alpha)
+        if len(failures) != 1:
+            continue
+        name = failures[0]
+        single[name] += 1
+        blocked.setdefault(name, []).append(
+            {
+                "id": str(alpha.get("id") or ""),
+                "expression": " ".join(str(alpha["expression"]).split()),
+                "sharpe": _registry_metric(alpha, "sharpe"),
+                "fitness": _registry_metric(alpha, "fitness"),
+                "value_text": _check_value_text(alpha, name, name.lower()),
+                "gap": _check_gap(alpha, name),
+            }
+        )
+    for rows in blocked.values():
+        rows.sort(key=lambda row: (row["gap"], -(row["sharpe"] or 0.0)))
+
+    pool = [
+        {
+            "id": str(alpha.get("id") or ""),
+            "expression": " ".join(str(alpha["expression"]).split()),
+            "sharpe": _registry_metric(alpha, "sharpe"),
+            "fitness": _registry_metric(alpha, "fitness"),
+        }
+        for alpha in registry.get("alphas", [])
+        if isinstance(alpha, dict)
+        and str(alpha.get("status") or "").upper() == "ACTIVE"
+        and str(alpha.get("expression") or "").strip()
+    ]
+    pool.sort(key=lambda row: row["sharpe"] if row["sharpe"] is not None else -99.0, reverse=True)
+
+    check = single.most_common(1)[0][0] if single else ""
+    return {
+        "check": check,
+        "n_blocked": single.get(check, 0),
+        "single_failure_counts": dict(single.most_common()),
+        "blocked": blocked.get(check, [])[:examples],
+        "pool": pool,
+        "n_evaluated": n_evaluated,
+        "n_unresolved": n_unresolved,
+    }
+
+
+def render_bottleneck(report: dict[str, Any]) -> str:
+    pool = report.get("pool") or []
+    pool_lines = [
+        f"- {row['expression']} | sharpe {_format_metric(row['sharpe'], '.2f')} "
+        f"fitness {_format_metric(row['fitness'], '.2f')}"
+        for row in pool
+    ]
+    pool_text = "\n".join(pool_lines) or "- nothing has been submitted yet"
+
+    evaluated = report.get("n_evaluated", 0)
+    unresolved = report.get("n_unresolved", 0)
+    scope = (
+        f"Of {evaluated} fully evaluated alphas, {report.get('n_blocked', 0)} pass every other "
+        f"check and fail only this one. Another {unresolved} alphas still have a check the "
+        f"platform never evaluated, because it stops at the first failure, so they never "
+        f"reached this gate."
+    )
+
+    check = report.get("check") or ""
+    if not check:
+        return (
+            f"No candidate has reached the last gate: of {evaluated} fully evaluated alphas, "
+            f"none passes every check but one.\n\n"
+            f"The submitted pool:\n{pool_text}"
+        )
+
+    explanation = FAILURE_EXPLANATIONS.get(check, "")
+    blocked = report.get("blocked") or []
+    blocked_lines = [
+        f"- {row['id']} | {row['expression']} | sharpe {_format_metric(row['sharpe'], '.2f')} "
+        f"fitness {_format_metric(row['fitness'], '.2f')}"
+        + (f" | {row['value_text']}" if row["value_text"] else "")
+        for row in blocked
+    ]
+    counts = report.get("single_failure_counts") or {}
+    others = ", ".join(f"{name} {count}" for name, count in counts.items() if name != check)
+    return (
+        f"The check that blocks otherwise-complete candidates is {check}. {scope} "
+        f"{explanation}\n\n"
+        f"The submitted pool:\n{pool_text}\n\n"
+        f"The closest attempts, nearest to the limit first:\n"
+        + ("\n".join(blocked_lines) or "- none recorded")
+        + (f"\n\nOther checks that block a fully evaluated candidate on their own: {others}." if others else "")
+    )
 
 
 def render_track_record(rows: list[dict[str, Any]]) -> str:
@@ -619,6 +788,7 @@ def prompt_facts(registry: dict[str, Any], catalog: dict[str, Any]) -> dict[str,
     return {
         "N_ALPHAS": str(n),
         "FAILURE_BULLETS": "\n".join(bullets) or "- no failures recorded yet",
+        "BOTTLENECK": render_bottleneck(bottleneck_report(registry)),
         "N_SUBMITTED": str(len(submitted)),
         "TS_RANK_SHARE": f"{100.0 * ts_rank / len(submitted):.0f}%" if submitted else "none",
         "PRODUCT_RATE": _pass_rate(lambda expression: "*" in expression or "/" in expression),

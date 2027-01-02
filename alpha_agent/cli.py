@@ -269,6 +269,7 @@ def _brain_autonomy(args: argparse.Namespace) -> None:
         "ledger": result["ledger"],
         "speed_prior": result.get("speed_prior"),
         "ucb": result["plan"].get("ucb"),
+        "search_space": result["plan"].get("search_space"),
         "n_actions": result["plan"]["n_actions"],
         "by_kind": result["plan"]["by_kind"],
     }
@@ -495,7 +496,16 @@ def build_parser() -> argparse.ArgumentParser:
     brain_success.set_defaults(func=_brain_success_memory)
 
     brain_autonomy = subparsers.add_parser("brain-autonomy")
-    brain_autonomy.add_argument("--max-probes", type=int, default=8)
+    brain_autonomy.add_argument(
+        "--max-probes",
+        type=int,
+        default=4,
+        help=(
+            "Fields to open with a probe. Each field emits a sign pair, and the job "
+            "writer takes a third of --max-jobs for probes, so this should be "
+            "--max-jobs // 6 for the slot allocation to match what actually runs"
+        ),
+    )
     brain_autonomy.add_argument("--max-jobs", type=int, default=24)
     brain_autonomy.add_argument("--min-coverage", type=float, default=0.6)
     brain_autonomy.add_argument("--jobs", action="store_true", help="Also write a simulation job file")

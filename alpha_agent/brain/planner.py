@@ -34,6 +34,28 @@ MEASURE = "measure"
 # field or a new shape can still be independent of what is in the pool.
 OCCUPIED_CATEGORY_PENALTY = 0.4
 
+# Probe slots are shared out by how much of each dataset is still unprobed, and
+# no single dataset may take more than this share. Proportional alone lets the
+# largest dataset take every slot, which is how a search ends up circling a
+# handful of datasets while most of the catalogue is never touched.
+DATASET_SLOT_CAP = 0.5
+
+
+def _probe_eligible(entry: Any, min_coverage: float, exclude: set[str]) -> bool:
+    """Whether a field could be probed at all, before the ledger is consulted.
+
+    Kept in one place because the probe budget and the coverage report have to
+    agree on what counts as searchable, or the report describes a space the
+    planner cannot actually reach.
+    """
+    if not isinstance(entry, dict) or not entry.get("id"):
+        return False
+    if not entry.get("usable_matrix"):
+        return False
+    if (_as_float(entry.get("coverage")) or 0.0) < min_coverage:
+        return False
+    return str(entry.get("category") or "") not in exclude
+
 
 @dataclass
 class Action:
@@ -191,17 +213,9 @@ def candidate_fields(
     occupied = occupied or set()
     result: list[dict[str, Any]] = []
     for entry in catalog.get("fields", []):
-        if not isinstance(entry, dict) or not entry.get("id"):
+        if not _probe_eligible(entry, min_coverage, exclude):
             continue
-        if not entry.get("usable_matrix"):
-            continue
-        coverage = _as_float(entry.get("coverage")) or 0.0
-        if coverage < min_coverage:
-            continue
-        field_id = str(entry["id"])
-        if str(entry.get("category") or "") in exclude:
-            continue
-        state = ledger.get(field_id)
+        state = ledger.get(str(entry["id"]))
         if state is not None and state.status in {KILLED, PROMOTED}:
             continue
         result.append(entry)
@@ -241,6 +255,72 @@ def occupied_categories(registry: dict[str, Any], catalog: dict[str, Any]) -> se
     return occupied
 
 
+def search_space(
+    catalog: dict[str, Any],
+    ledger: FamilyLedger,
+    min_coverage: float = 0.6,
+    exclude_categories: set[str] | None = None,
+) -> dict[str, dict[str, int]]:
+    """How much of each dataset is still unprobed.
+
+    This is what tells the planner where the search has never been. Without it
+    the probe budget follows the datasets that produced signal early, and the
+    rest of the catalogue is never reached.
+    """
+    exclude = exclude_categories or set()
+    tried = {state.field_id for state in ledger.fields.values()}
+    report: dict[str, dict[str, int]] = {}
+    for entry in catalog.get("fields", []):
+        if not _probe_eligible(entry, min_coverage, exclude):
+            continue
+        state = ledger.get(str(entry["id"]))
+        if state is not None and state.status in {KILLED, PROMOTED}:
+            continue
+        dataset = str(entry.get("dataset") or entry.get("category") or "unknown")
+        row = report.setdefault(dataset, {"eligible": 0, "probed": 0, "unprobed": 0})
+        row["eligible"] += 1
+        if str(entry["id"]) in tried:
+            row["probed"] += 1
+        else:
+            row["unprobed"] += 1
+    return report
+
+
+def allocate_slots(
+    mass: dict[str, int],
+    slots: int,
+    cap_fraction: float = DATASET_SLOT_CAP,
+) -> dict[str, int]:
+    """Split probe slots across datasets by unprobed mass, capping any one of them.
+
+    Largest remainder, so the slots add up to what was asked for, and a dataset
+    never receives more than it has fields left to give.
+    """
+    live = {name: count for name, count in mass.items() if count > 0}
+    if not live or slots <= 0:
+        return {}
+    cap = max(1, int(slots * cap_fraction))
+    total = sum(live.values())
+    ideal = {name: slots * count / total for name, count in live.items()}
+    # A dataset can never receive more slots than it has fields left to give.
+    allocation = {
+        name: min(cap, live[name], int(value)) for name, value in ideal.items()
+    }
+    remaining = slots - sum(allocation.values())
+    while remaining > 0:
+        candidates = [
+            (ideal[name] - allocation[name], name)
+            for name in live
+            if allocation[name] < min(cap, live[name])
+        ]
+        if not candidates:
+            break
+        candidates.sort(reverse=True)
+        allocation[candidates[0][1]] += 1
+        remaining -= 1
+    return {name: count for name, count in allocation.items() if count > 0}
+
+
 def plan_probes(
     catalog: dict[str, Any],
     ledger: FamilyLedger,
@@ -252,38 +332,32 @@ def plan_probes(
 ) -> list[Action]:
     """Opening probes for fields nothing has touched yet.
 
-    The budget is spread across categories rather than spent on the global
-    top-N, because a single score formula lets one category monopolise every
-    probe and the field that worked can sit just below the cut inside a
-    category nobody else is exploring.
+    Slots are shared across datasets by how much of each is still unprobed, so a
+    dataset that has been mined out stops absorbing budget and the search moves
+    on by itself. Within a dataset the fields are still the highest scoring, so
+    the allocation decides where to look and the score decides what to look at.
     """
     occupied = occupied or set()
     tried_ids = {state.field_id for state in ledger.fields.values()}
-    by_category: dict[str, list[dict[str, Any]]] = {}
-    for entry in candidate_fields(catalog, ledger, min_coverage, exclude_categories, occupied, speed_boost):
+    by_dataset: dict[str, list[dict[str, Any]]] = {}
+    for entry in candidate_fields(
+        catalog, ledger, min_coverage, exclude_categories, occupied, speed_boost
+    ):
         field_id = str(entry["id"])
         if field_id in tried_ids:
             continue
-        category = str(entry.get("category") or "")
-        by_category.setdefault(category, []).append(entry)
+        dataset = str(entry.get("dataset") or entry.get("category") or "")
+        by_dataset.setdefault(dataset, []).append(entry)
+
+    allocation = allocate_slots(
+        {dataset: len(entries) for dataset, entries in by_dataset.items()}, limit
+    )
 
     actions: list[Action] = []
-    chosen: set[str] = set()
-    round_index = 0
-    categories = sorted(by_category)
-    while len(chosen) < limit and categories:
-        progressed = False
-        for category in list(categories):
-            entries = by_category[category]
-            if round_index >= len(entries):
-                categories.remove(category)
-                continue
-            entry = entries[round_index]
+    for dataset in sorted(allocation):
+        for entry in by_dataset.get(dataset, [])[: allocation[dataset]]:
             field_id = str(entry["id"])
-            if field_id in chosen:
-                continue
-            chosen.add(field_id)
-            progressed = True
+            category = str(entry.get("category") or "")
             score = field_score(entry, speed_boost)
             is_occupied = category in occupied
             if is_occupied:
@@ -295,7 +369,7 @@ def plan_probes(
                         field_id=field_id,
                         reason=(
                             f"untested, coverage {_as_float(entry.get('coverage')):.2f}, "
-                            f"category {category}"
+                            f"dataset {dataset}, category {category}"
                             + (" (already occupied by the pool, ranked lower)" if is_occupied else "")
                         ),
                         candidate=candidate,
@@ -304,16 +378,13 @@ def plan_probes(
                             "coverage": entry.get("coverage"),
                             "user_count": entry.get("user_count"),
                             "category": category,
+                            "dataset": dataset,
                             "description": entry.get("description"),
                             "occupied_category": is_occupied,
+                            "slot_share": round(allocation[dataset] / max(limit, 1), 3),
                         },
                     )
                 )
-            if len(chosen) >= limit:
-                break
-        if not progressed:
-            break
-        round_index += 1
     return actions
 
 
@@ -845,6 +916,7 @@ def plan(
     return {
         "speed_boost": round(speed_boost, 3),
         "ucb": ucb_report,
+        "search_space": search_space(catalog, working, min_coverage, exclude_categories),
         "n_actions": len(unique),
         "by_kind": {
             kind: sum(1 for action in unique if action.kind == kind)
@@ -969,6 +1041,15 @@ def actions_to_jobs(
         kind = action.get("kind")
         if kind in buckets:
             buckets[kind].append(action)
+
+    # A probe field emits a sign pair, and a field that is only half-run says
+    # nothing about the field. Keeping each field's variants adjacent means the
+    # round robin below opens a field whole or not at all, so the number of
+    # fields probed matches the slots the planner allocated.
+    probe_by_field: dict[str, list[dict[str, Any]]] = {}
+    for action in buckets[PROBE]:
+        probe_by_field.setdefault(str(action.get("field_id") or ""), []).append(action)
+    buckets[PROBE] = [action for group in probe_by_field.values() for action in group]
 
     jobs: list[dict[str, Any]] = []
     seen: set[str] = set()

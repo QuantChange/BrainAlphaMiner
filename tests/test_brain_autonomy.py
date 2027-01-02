@@ -1136,3 +1136,172 @@ def test_propose_shapes_sends_the_whole_history_and_no_token_ceiling():
     assert "a2 | rank(volume)" in user_prompt
     assert client.kwargs["max_tokens"] is None
     assert client.kwargs["reasoning_effort"] == "max"
+
+
+def test_render_history_marks_the_pool_and_the_measured_self_correlation():
+    from alpha_agent.brain.shapes import render_history
+
+    registry = {
+        "alphas": [
+            {
+                "id": "pool",
+                "date_created": "2026-12-01T00:00:00",
+                "status": "ACTIVE",
+                "expression": "rank(close)",
+                "metrics": {"sharpe": 1.6, "fitness": 1.1, "turnover": 0.2},
+                "checks": [{"name": "SELF_CORRELATION", "result": "PASS", "value": 0.3, "limit": 0.7}],
+                "checks_pass_all": True,
+            },
+            {
+                "id": "blocked",
+                "date_created": "2026-12-02T00:00:00",
+                "expression": "rank(volume)",
+                "metrics": {"sharpe": 1.8, "fitness": 1.1, "turnover": 0.2},
+                "checks": [{"name": "SELF_CORRELATION", "result": "FAIL", "value": 0.9247, "limit": 0.7}],
+                "checks_pass_all": False,
+            },
+        ]
+    }
+    lines = render_history(registry).splitlines()
+    assert lines[0].startswith("pool [SUBMITTED] |")
+    assert "selfcorr 0.3000/0.70" in lines[0]
+    assert "[SUBMITTED]" not in lines[1]
+    assert "selfcorr 0.9247/0.70" in lines[1]
+
+
+def test_bottleneck_ignores_candidates_that_never_reached_the_last_gate():
+    from alpha_agent.brain.shapes import bottleneck_report
+
+    registry = {
+        "alphas": [
+            # Fails an early check, so the platform never evaluated the last one.
+            {
+                "id": "early",
+                "expression": "rank(close)",
+                "checks": [
+                    {"name": "LOW_FITNESS", "result": "FAIL", "value": 0.9, "limit": 1.0},
+                    {"name": "SELF_CORRELATION", "result": "PENDING"},
+                ],
+            },
+            {
+                "id": "late1",
+                "expression": "rank(volume)",
+                "checks": [
+                    {"name": "LOW_FITNESS", "result": "PASS", "value": 1.2, "limit": 1.0},
+                    {"name": "SELF_CORRELATION", "result": "FAIL", "value": 0.95, "limit": 0.7},
+                ],
+            },
+            {
+                "id": "late2",
+                "expression": "rank(open)",
+                "checks": [
+                    {"name": "LOW_FITNESS", "result": "PASS", "value": 1.2, "limit": 1.0},
+                    {"name": "SELF_CORRELATION", "result": "FAIL", "value": 0.75, "limit": 0.7},
+                ],
+            },
+        ]
+    }
+    report = bottleneck_report(registry)
+    assert report["check"] == "SELF_CORRELATION"
+    assert report["n_blocked"] == 2
+    assert report["n_evaluated"] == 2
+    assert report["n_unresolved"] == 1
+    # Nearest to the limit first, so the model sees what comes closest.
+    assert [row["id"] for row in report["blocked"]] == ["late2", "late1"]
+
+
+def test_bottleneck_follows_the_registry_when_another_check_blocks():
+    from alpha_agent.brain.shapes import bottleneck_report, render_bottleneck
+
+    registry = {
+        "alphas": [
+            {
+                "id": "a",
+                "status": "ACTIVE",
+                "expression": "rank(close)",
+                "metrics": {"sharpe": 1.6, "fitness": 1.1},
+                "checks": [{"name": "LOW_SHARPE", "result": "PASS", "value": 1.6, "limit": 1.25}],
+                "checks_pass_all": True,
+            },
+            {
+                "id": "b",
+                "expression": "rank(volume)",
+                "metrics": {"sharpe": 1.4, "fitness": 0.8},
+                "checks": [
+                    {"name": "LOW_SHARPE", "result": "PASS", "value": 1.4, "limit": 1.25},
+                    {"name": "LOW_FITNESS", "result": "FAIL", "value": 0.8, "limit": 1.0},
+                ],
+            },
+        ]
+    }
+    report = bottleneck_report(registry)
+    assert report["check"] == "LOW_FITNESS"
+    text = render_bottleneck(report)
+    assert "LOW_FITNESS" in text
+    assert "rank(close)" in text
+
+
+def _probe_catalog():
+    def entry(field_id, dataset, category, coverage=0.9, usable=True, users=100):
+        return {
+            "id": field_id,
+            "usable_matrix": usable,
+            "coverage": coverage,
+            "category": category,
+            "dataset": dataset,
+            "user_count": users,
+        }
+
+    return {
+        "fields": [
+            *[entry(f"a{i}", "Analyst Estimate", "Analyst") for i in range(10)],
+            entry("a_best", "Analyst Estimate", "Analyst", users=100000),
+            *[entry(f"b{i}", "Report Footnotes", "Fundamental") for i in range(10)],
+            entry("sparse", "Analyst Estimate", "Analyst", coverage=0.2),
+            entry("unusable", "Analyst Estimate", "Analyst", usable=False),
+        ]
+    }
+
+
+def test_search_space_counts_eligible_probed_and_unprobed():
+    from alpha_agent.brain.family_ledger import FamilyLedger, FieldState
+    from alpha_agent.brain.planner import search_space
+
+    ledger = FamilyLedger({"a0": FieldState(field_id="a0", alpha_ids=["x"])})
+    space = search_space(_probe_catalog(), ledger, min_coverage=0.6)
+    assert space["Analyst Estimate"] == {"eligible": 11, "probed": 1, "unprobed": 10}
+    assert space["Report Footnotes"] == {"eligible": 10, "probed": 0, "unprobed": 10}
+    # A sparse or unusable field is not searchable at all.
+    assert sum(row["eligible"] for row in space.values()) == 21
+
+
+def test_allocate_slots_caps_any_single_dataset():
+    from alpha_agent.brain.planner import allocate_slots
+
+    allocation = allocate_slots({"big": 100, "small": 10}, slots=8, cap_fraction=0.5)
+    assert sum(allocation.values()) == 8
+    assert allocation["big"] <= 4
+    assert allocation["small"] >= 1
+
+
+def test_allocate_slots_never_exceeds_the_fields_a_dataset_has():
+    from alpha_agent.brain.planner import allocate_slots
+
+    assert allocate_slots({"tiny": 3}, slots=8, cap_fraction=0.5) == {"tiny": 3}
+
+
+def test_plan_probes_spreads_slots_by_unprobed_mass():
+    from alpha_agent.brain.family_ledger import FamilyLedger
+    from alpha_agent.brain.planner import plan_probes
+
+    actions = plan_probes(_probe_catalog(), FamilyLedger({}), limit=4, min_coverage=0.6)
+    by_dataset: dict[str, set[str]] = {}
+    for action in actions:
+        by_dataset.setdefault(action.evidence["dataset"], set()).add(action.field_id)
+    # Two equally sized datasets under a 50% cap take two fields each.
+    assert {name: len(ids) for name, ids in by_dataset.items()} == {
+        "Analyst Estimate": 2,
+        "Report Footnotes": 2,
+    }
+    # Within a dataset the score still decides which field is opened.
+    assert "a_best" in by_dataset["Analyst Estimate"]
