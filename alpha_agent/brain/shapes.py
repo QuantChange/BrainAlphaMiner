@@ -65,6 +65,15 @@ instruments.
 A proposal that does not address this is unlikely to be submittable however
 good its other metrics are.
 
+## Candidates that miss by a small margin
+
+These pass every other check and miss one by a narrow gap. They are the
+cheapest things to fix, and they show which direction is nearly enough. A shape
+that fixes a near miss here is not the same shape that fixes the bottleneck
+above, so say which one you are aiming at.
+
+<<NEAR_MISSES>>
+
 ## What has actually worked
 
 Of the <<N_SUBMITTED>> submitted alphas, <<TS_RANK_SHARE>> pass the signal
@@ -744,6 +753,69 @@ def render_track_record(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def near_miss_report(
+    registry: dict[str, Any],
+    exclude_check: str = "",
+    examples: int = 12,
+    tolerance: float = 0.15,
+) -> list[dict[str, Any]]:
+    """Candidates that pass every check but one, and miss that one narrowly.
+
+    The bottleneck section answers "what stops a finished candidate". This
+    answers "what is nearly finished", which is a different question: a
+    candidate short of fitness by a tenth is a different problem from one that
+    correlates with the pool, and a shape that fixes the first is not the shape
+    that fixes the second.
+    """
+    rows: list[dict[str, Any]] = []
+    for alpha in registry.get("alphas", []):
+        if not isinstance(alpha, dict) or not str(alpha.get("expression") or "").strip():
+            continue
+        failures = _failed_checks(alpha)
+        if len(failures) != 1 or failures[0] == exclude_check:
+            continue
+        name = failures[0]
+        check = _check_entry(alpha, name)
+        if not check:
+            continue
+        try:
+            value = float(check["value"])
+            limit = float(check["limit"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        gap = abs(value - limit) / abs(limit) if limit else abs(value - limit)
+        if gap > tolerance:
+            continue
+        rows.append(
+            {
+                "id": str(alpha.get("id") or ""),
+                "expression": " ".join(str(alpha["expression"]).split()),
+                "sharpe": _registry_metric(alpha, "sharpe"),
+                "fitness": _registry_metric(alpha, "fitness"),
+                "check": name,
+                "value": value,
+                "limit": limit,
+                "gap": gap,
+                "unmeasured": bool(_pending_checks(alpha)),
+            }
+        )
+    rows.sort(key=lambda row: row["gap"])
+    return rows[:examples]
+
+
+def render_near_misses(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "- no candidate misses a single check by a narrow margin"
+    lines = [
+        f"- {row['id']} | {row['expression']} | sharpe {_format_metric(row['sharpe'], '.2f')} "
+        f"fitness {_format_metric(row['fitness'], '.2f')} | {row['check']} "
+        f"{row['value']:.4f} against a {row['limit']:.4f} limit ({row['gap'] * 100:.0f}% short)"
+        + (" | its self-correlation was never evaluated" if row["unmeasured"] else "")
+        for row in rows
+    ]
+    return "\n".join(lines)
+
+
 def prompt_facts(registry: dict[str, Any], catalog: dict[str, Any]) -> dict[str, str]:
     """Registry facts the prompt states, computed rather than remembered.
 
@@ -785,10 +857,14 @@ def prompt_facts(registry: dict[str, Any], catalog: dict[str, Any]) -> dict[str,
     mode_ops, mode_n = op_counts.most_common(1)[0] if op_counts else (0, 0)
     max_ops = max(op_counts) if op_counts else 0
 
+    report = bottleneck_report(registry)
     return {
         "N_ALPHAS": str(n),
         "FAILURE_BULLETS": "\n".join(bullets) or "- no failures recorded yet",
-        "BOTTLENECK": render_bottleneck(bottleneck_report(registry)),
+        "BOTTLENECK": render_bottleneck(report),
+        "NEAR_MISSES": render_near_misses(
+            near_miss_report(registry, exclude_check=str(report.get("check") or ""))
+        ),
         "N_SUBMITTED": str(len(submitted)),
         "TS_RANK_SHARE": f"{100.0 * ts_rank / len(submitted):.0f}%" if submitted else "none",
         "PRODUCT_RATE": _pass_rate(lambda expression: "*" in expression or "/" in expression),

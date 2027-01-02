@@ -1518,6 +1518,8 @@ python -m alpha_agent.cli brain-import --export artifacts/brain/browser_export.j
 
 `ingest_browser_export` 一次性完成 11 件事：归一化 → 写 PnL CSV → 合并 registry → 构建谱系图 → 失败分类 → 统计修正 → 压力矩阵 → 因子池边际 → 填充缓存 → 追加账本 → 重建看板。
 
+**导出文件应当带上 `submitted_expression`**（每条记录的顶层字段，即提交给平台的原始表达式）。平台会改写一部分字段名，存回来的 `regular.code` 于是读的是另一个字段；不记录提交形式，规划器就永远认为被改名的那个字段没被试过，会每轮重复探测它。导入时该字段存为 `submitted_expression`，账本把两个表达式的字段都记为已试过。
+
 ### 步骤 7 — 文献与主张证据
 
 ```bash
@@ -2591,8 +2593,11 @@ FAST_DESCRIPTION = re.compile(r"return|percent change|pct|intraday|minute|price"
 |---|---|---|
 | 失败分布、已提交数量、算子规模分布 | `prompt_facts()` | 写死的统计会随注册表增长变成错误信息，所以每次调用重算 |
 | **当前卡点** | `bottleneck_report()` | 见下 |
+| **只差一点的候选** | `near_miss_report()` | 通过其余全部检查、只差一项且差距很小的 alpha，连同该项的实测值与上限 |
 | 全部已模拟历史 | `render_history()` | 每条 alpha 一行：表达式 + Sharpe / fitness / 换手 + 实测自相关 + 通过或失败项，按时间排序。已提交的因子带 `[SUBMITTED]` 标记。上下文装得下，因此不做摘要也不截断 |
 | 模型自己提案的战绩 | `shape_track_record()` | 骨架 → 实测结果。注册表不记录骨架与 alpha 的对应关系，作业文件每轮又被覆盖，所以提案单独持久化在 `shape_history.json`，再按表达式关联结果 |
+
+卡点和近失回答的是两个不同的问题：前者是「什么挡住了已经做完的候选」，后者是「什么差一点就做完」。差 fitness 0.01 的候选和与池子相关的候选，需要的形状不是同一个，所以两段分开给，并要求模型说明自己在针对哪一个。
 
 ##### 卡点是怎么识别的
 

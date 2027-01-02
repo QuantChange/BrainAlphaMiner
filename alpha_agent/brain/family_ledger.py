@@ -181,6 +181,15 @@ def build_ledger_from_registry(
         if not expression:
             continue
         fields = signal_fields(expression) or []
+        # The platform rewrites some field names, so the expression it stores can
+        # read a different field from the one that was actually probed. A trial
+        # belongs to both, otherwise the submitted field stays untested forever
+        # and gets probed again every cycle.
+        submitted = str(alpha.get("submitted_expression") or "")
+        if submitted and submitted != expression:
+            for field_id in signal_fields(submitted) or []:
+                if field_id not in fields:
+                    fields.append(field_id)
         if not fields:
             continue
         metrics = alpha.get("metrics") or {}

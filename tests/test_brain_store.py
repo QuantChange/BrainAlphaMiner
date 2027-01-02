@@ -71,3 +71,38 @@ def test_ingest_browser_export_writes_pnl_and_flags(tmp_path):
         ("2024-01-01", 0.0),
         ("2024-01-02", 500_000.0),
     ]
+
+
+def test_ingest_keeps_the_submitted_expression_when_the_platform_rewrites_it(tmp_path):
+    import json
+
+    from alpha_agent.brain.store import ingest_browser_export, load_registry
+
+    submitted = "group_neutralize(rank(ts_rank(alias_field, 250)), subindustry)"
+    stored = "group_neutralize(rank(ts_rank(canonical_field, 250)), subindustry)"
+    export = tmp_path / "export.json"
+    export.write_text(
+        json.dumps(
+            {
+                "source": "test",
+                "alphas": [
+                    {
+                        "alpha": {
+                            "id": "A1",
+                            "regular": {"code": stored},
+                            "is": {"checks": [], "sharpe": 1.2},
+                            "settings": {},
+                        },
+                        "pnl": None,
+                        "submitted_expression": submitted,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry_path = tmp_path / "registry.json"
+    ingest_browser_export(export, registry_path=registry_path)
+    alpha = load_registry(registry_path)["alphas"][0]
+    assert alpha["expression"] == stored
+    assert alpha["submitted_expression"] == submitted

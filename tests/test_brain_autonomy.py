@@ -1305,3 +1305,103 @@ def test_plan_probes_spreads_slots_by_unprobed_mass():
     }
     # Within a dataset the score still decides which field is opened.
     assert "a_best" in by_dataset["Analyst Estimate"]
+
+
+def test_near_misses_are_the_ones_short_of_a_single_check():
+    from alpha_agent.brain.shapes import near_miss_report, render_near_misses
+
+    registry = {
+        "alphas": [
+            {
+                "id": "close",
+                "expression": "rank(close)",
+                "metrics": {"sharpe": 1.6, "fitness": 0.99},
+                "checks": [{"name": "LOW_FITNESS", "result": "FAIL", "value": 0.99, "limit": 1.0}],
+            },
+            {
+                "id": "far",
+                "expression": "rank(volume)",
+                "metrics": {"sharpe": 1.2, "fitness": 0.4},
+                "checks": [{"name": "LOW_FITNESS", "result": "FAIL", "value": 0.4, "limit": 1.0}],
+            },
+            {
+                "id": "two",
+                "expression": "rank(open)",
+                "metrics": {"sharpe": 1.2, "fitness": 0.99},
+                "checks": [
+                    {"name": "LOW_FITNESS", "result": "FAIL", "value": 0.99, "limit": 1.0},
+                    {"name": "LOW_SHARPE", "result": "FAIL", "value": 1.2, "limit": 1.25},
+                ],
+            },
+            {
+                "id": "bottleneck",
+                "expression": "rank(high)",
+                "metrics": {"sharpe": 1.6, "fitness": 1.1},
+                "checks": [
+                    {"name": "SELF_CORRELATION", "result": "FAIL", "value": 0.71, "limit": 0.7}
+                ],
+            },
+        ]
+    }
+    rows = near_miss_report(registry, exclude_check="SELF_CORRELATION")
+    assert [row["id"] for row in rows] == ["close"]
+    text = render_near_misses(rows)
+    assert "LOW_FITNESS" in text
+    assert "1% short" in text
+
+
+def test_near_misses_flag_a_candidate_the_platform_never_finished_evaluating():
+    from alpha_agent.brain.shapes import near_miss_report, render_near_misses
+
+    registry = {
+        "alphas": [
+            {
+                "id": "unfinished",
+                "expression": "rank(close)",
+                "metrics": {"sharpe": 1.6, "fitness": 0.99},
+                "checks": [
+                    {"name": "LOW_FITNESS", "result": "FAIL", "value": 0.99, "limit": 1.0},
+                    {"name": "SELF_CORRELATION", "result": "PENDING"},
+                ],
+            }
+        ]
+    }
+    rows = near_miss_report(registry)
+    assert rows[0]["unmeasured"] is True
+    assert "never evaluated" in render_near_misses(rows)
+
+
+def test_ledger_counts_a_field_the_platform_renamed_as_tried(tmp_path):
+    from alpha_agent.brain.family_ledger import build_ledger_from_registry
+
+    registry = {
+        "alphas": [
+            {
+                "id": "A1",
+                "expression": "rank(canonical_field)",
+                "submitted_expression": "rank(alias_field)",
+                "metrics": {"sharpe": 1.2, "fitness": 1.1},
+            }
+        ]
+    }
+    catalog = {
+        "fields": [
+            {"id": "alias_field", "usable_matrix": True, "coverage": 1.0},
+            {"id": "canonical_field", "usable_matrix": True, "coverage": 1.0},
+        ]
+    }
+    fields = {
+        "rank(alias_field)": ["alias_field"],
+        "rank(canonical_field)": ["canonical_field"],
+    }
+    ledger = build_ledger_from_registry(
+        registry,
+        catalog,
+        lambda expression: fields.get(expression, []),
+        path=tmp_path / "ledger.json",
+    )
+    # Without the submitted form the aliased field would stay untested and be
+    # probed again every cycle.
+    assert ledger.get("alias_field") is not None
+    assert ledger.get("alias_field").alpha_ids == ["A1"]
+    assert ledger.get("canonical_field") is not None

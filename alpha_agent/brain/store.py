@@ -266,6 +266,18 @@ def ingest_browser_export(
         normalized["prompt_hash"] = normalized.get("prompt_hash") or alpha_payload.get("prompt_hash") or entry.get("prompt_hash")
         normalized["model"] = normalized.get("model") or alpha_payload.get("model") or entry.get("model")
         normalized["import_source"] = str(entry.get("source") or alpha_payload.get("source") or export_source)
+        # The platform rewrites some field names, so the expression it stores is
+        # not always the one that was submitted. Keeping the submitted form is
+        # what lets the planner see that an aliased field has already been tried
+        # instead of probing it again every cycle.
+        submitted = (
+            entry.get("submitted_expression")
+            or alpha_payload.get("submitted_expression")
+            or (previous or {}).get("submitted_expression")
+        )
+        submitted = str(submitted).strip() if submitted else ""
+        if submitted and submitted != normalized["expression"]:
+            normalized["submitted_expression"] = submitted
         if alpha_id in existing:
             updated += 1
         else:
